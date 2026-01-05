@@ -1,0 +1,8 @@
+version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[[package]]
+name = "junior-fall-ai-practice-2026-2"
+version = "0.1.0"
+source = { virtual = "." }

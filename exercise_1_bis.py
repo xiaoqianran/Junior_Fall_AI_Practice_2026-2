@@ -21,7 +21,7 @@ from data import get_person_name
 # ---------------------------------------------------------
 CONFIG = {
     'random_seed': 42,
-    'k_values': [3, 5, 8, 10, 12, 15, 20, 25, 30],  # 要测试的主成分数量
+    'k_values': [3, 5, 8, 10, 12, 14, 16],  # 要测试的主成分数量（适配16张训练图片）
     'distance_methods': ['cosine', 'euclidean', 'mahalanobis', 'normalized'],
     'use_whitening': True,  # 是否使用白化
     'use_lda': False,  # 是否使用LDA增强 (需要多个类别)

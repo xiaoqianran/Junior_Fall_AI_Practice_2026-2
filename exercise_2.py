@@ -38,8 +38,8 @@ class FaceRecognitionApp(QWidget):
         self.is_camera_running = True
         
         # 识别参数 - 使用最佳配置
-        self.recognition_method = 'mahalanobis'  # 马氏距离效果最好
-        self.k_components = min(5, exercise_1.n_samples)  # K=5 效果最佳
+        self.recognition_method = 'cosine'  # 余弦相似度更稳定
+        self.k_components = min(10, exercise_1.n_samples)  # 使用更多主成分
         
         # 加载数据
         try:
@@ -97,7 +97,7 @@ class FaceRecognitionApp(QWidget):
         camera_layout.addWidget(self.lbl_camera)
         camera_group.setLayout(camera_layout)
         
-        # 遮挡图像
+        # 遮挡图像显示
         masked_group = QGroupBox("遮挡图像")
         masked_layout = QVBoxLayout()
         self.lbl_masked = self.create_img_label()
@@ -132,14 +132,15 @@ class FaceRecognitionApp(QWidget):
         # === 控制按钮 ===
         btn_layout = QHBoxLayout()
         
-        self.btn_take = QPushButton("📷 拍照")
+        self.btn_take = QPushButton("📷 拍摄")
         self.btn_recog = QPushButton("🔍 识别")
         self.btn_mask = QPushButton("🎭 添加遮挡")
-        self.btn_recon = QPushButton("🔧 PCA 重构")
+        self.btn_video_recon = QPushButton("🎬 视频重构")
+        self.btn_recon = QPushButton("🔧 重构")
         self.btn_reset = QPushButton("🔄 重置")
         
-        buttons = [self.btn_take, self.btn_recog, self.btn_mask, self.btn_recon, self.btn_reset]
-        colors = ["#4CAF50", "#2196F3", "#FF9800", "#9C27B0", "#607D8B"]
+        buttons = [self.btn_take, self.btn_recog, self.btn_mask, self.btn_video_recon, self.btn_recon, self.btn_reset]
+        colors = ["#4CAF50", "#2196F3", "#E91E63", "#FF9800", "#9C27B0", "#607D8B"]
         
         for btn, color in zip(buttons, colors):
             btn.setFixedHeight(45)
@@ -165,6 +166,7 @@ class FaceRecognitionApp(QWidget):
         self.btn_take.clicked.connect(self.take_photo)
         self.btn_recog.clicked.connect(self.recognize_person)
         self.btn_mask.clicked.connect(self.add_mask)
+        self.btn_video_recon.clicked.connect(self.video_reconstruct)
         self.btn_recon.clicked.connect(self.reconstruct_face)
         self.btn_reset.clicked.connect(self.reset_all)
         
@@ -176,7 +178,7 @@ class FaceRecognitionApp(QWidget):
         # 方法选择
         param_layout.addWidget(QLabel("识别方法:"))
         self.combo_method = QComboBox()
-        self.combo_method.addItems(["马氏距离 (mahalanobis)", "余弦相似度 (cosine)", "欧氏距离 (euclidean)", "归一化距离 (normalized)"])
+        self.combo_method.addItems(["余弦相似度 (cosine)", "马氏距离 (mahalanobis)", "欧氏距离 (euclidean)", "归一化距离 (normalized)"])
         self.combo_method.currentIndexChanged.connect(self.on_method_changed)
         param_layout.addWidget(self.combo_method)
         
@@ -218,7 +220,7 @@ class FaceRecognitionApp(QWidget):
 
     def on_method_changed(self, index):
         """方法选择改变"""
-        methods = ['mahalanobis', 'cosine', 'euclidean', 'normalized']
+        methods = ['cosine', 'mahalanobis', 'euclidean', 'normalized']
         self.recognition_method = methods[index]
         print(f"Recognition method changed to: {self.recognition_method}")
 
@@ -282,9 +284,9 @@ class FaceRecognitionApp(QWidget):
         
         if face is not None:
             self.captured_face = face
-            self.masked_face = None
+            self.masked_face = None  # 清空遮挡图像
             
-            # 显示拍照结果
+            # 显示拍摄结果
             display_face = cv2.cvtColor(face, cv2.COLOR_GRAY2RGB)
             self.display_image(display_face, self.lbl_camera)
             
@@ -297,14 +299,14 @@ class FaceRecognitionApp(QWidget):
             self.lbl_recon.clear()
             self.lbl_recon.setText("")
             
-            self.show_result("✓ 拍照成功！人脸已检测并提取。", "success")
+            self.show_result("✓ 拍摄成功！人脸已检测并提取。", "success")
         else:
             self.show_result("⚠️ 未检测到人脸，请调整位置后重试", "warning")
 
     def recognize_person(self):
         """识别人脸"""
         if self.captured_face is None:
-            self.show_result("请先拍照", "warning")
+            self.show_result("请先拍摄", "warning")
             return
         
         print(f"\n=== 开始识别 (方法: {self.recognition_method}, K: {self.k_components}) ===")
@@ -322,6 +324,17 @@ class FaceRecognitionApp(QWidget):
         # 获取人名
         person_name = get_person_name(best_name)
         
+        # 显示匹配的训练图像到遮挡区域
+        try:
+            data_dict = np.load('data.npy', allow_pickle=True).item()
+            X_train = data_dict['X_training']
+            if best_idx < len(X_train):
+                matched_img = X_train[best_idx]
+                display_matched = cv2.cvtColor(matched_img, cv2.COLOR_GRAY2RGB)
+                self.display_image(display_matched, self.lbl_masked)
+        except Exception as e:
+            print(f"无法显示匹配图像: {e}")
+        
         # 打印详细信息
         print(f"\n距离排名 (前 5):")
         sorted_indices = np.argsort(all_dists)
@@ -332,10 +345,10 @@ class FaceRecognitionApp(QWidget):
         
         # 判断阈值 - 根据不同方法设置合适的阈值
         thresholds = {
-            'cosine': 0.3,
-            'euclidean': 3000,
-            'mahalanobis': 0.5,  # 马氏距离阈值调小
-            'normalized': 0.5
+            'cosine': 0.4,
+            'euclidean': 50000,
+            'mahalanobis': 1.0,
+            'normalized': 0.6
         }
         threshold = thresholds.get(self.recognition_method, 1.0)
         
@@ -352,10 +365,69 @@ class FaceRecognitionApp(QWidget):
                 "warning"
             )
 
+    def video_reconstruct(self):
+        """视频重构 - 实时 PCA 重构摄像头画面"""
+        if not hasattr(self, 'video_recon_running'):
+            self.video_recon_running = False
+        
+        if self.video_recon_running:
+            # 停止视频重构
+            self.video_recon_running = False
+            self.is_camera_running = True
+            self.btn_video_recon.setText("🎬 视频重构")
+            self.show_result("视频重构已停止", "info")
+        else:
+            # 开始视频重构
+            self.video_recon_running = True
+            self.is_camera_running = False
+            self.btn_video_recon.setText("⏹ 停止重构")
+            self.show_result("正在进行实时视频重构...", "info")
+            
+            # 启动视频重构定时器
+            self.video_recon_timer = QTimer()
+            self.video_recon_timer.timeout.connect(self.update_video_reconstruct)
+            self.video_recon_timer.start(50)  # 约 20 FPS
+    
+    def update_video_reconstruct(self):
+        """更新视频重构画面"""
+        if not self.video_recon_running:
+            if hasattr(self, 'video_recon_timer'):
+                self.video_recon_timer.stop()
+            return
+        
+        ret, frame = self.cap.read()
+        if not ret:
+            return
+        
+        # 提取人脸
+        face = data.get_face_region(frame, filename="video")
+        
+        if face is not None:
+            # 显示原始人脸
+            display_face = cv2.cvtColor(face, cv2.COLOR_GRAY2RGB)
+            self.display_image(display_face, self.lbl_camera)
+            
+            # PCA 重构
+            img_flat = face.reshape(1, -1).astype(np.float64)
+            k_recon = max(1, self.k_components)
+            
+            weights = exercise_1.project(img_flat, k_recon)
+            recon = exercise_1.reconstruct(weights, k_recon)
+            
+            # 显示重构结果
+            recon_img = recon.reshape(self.img_h, self.img_w)
+            recon_img = np.clip(recon_img, 0, 255).astype(np.uint8)
+            display_recon = cv2.cvtColor(recon_img, cv2.COLOR_GRAY2RGB)
+            self.display_image(display_recon, self.lbl_recon)
+        else:
+            # 显示原始帧
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            self.display_image(rgb, self.lbl_camera)
+
     def add_mask(self):
         """添加随机遮挡"""
         if self.captured_face is None:
-            self.show_result("请先拍照", "warning")
+            self.show_result("请先拍摄", "warning")
             return
         
         self.masked_face = self.captured_face.copy()
@@ -379,22 +451,22 @@ class FaceRecognitionApp(QWidget):
 
     def reconstruct_face(self):
         """PCA 重构修复"""
-        # 选择源图像
+        # 选择源图像 - 优先使用遮挡图像
         if self.masked_face is not None:
             src = self.masked_face
             src_name = "遮挡图像"
         elif self.captured_face is not None:
             src = self.captured_face
-            src_name = "原始图像"
+            src_name = "拍摄图像"
         else:
-            self.show_result("请先拍照", "warning")
+            self.show_result("请先拍摄", "warning")
             return
         
         # 展平
         img_flat = src.reshape(1, -1).astype(np.float64)
         
-        # 使用较少的主成分进行重构 (滤除噪声/遮挡)
-        k_recon = max(1, int(self.k_components * 0.8))
+        # 使用主成分进行重构 (滤除噪声/遮挡)
+        k_recon = max(1, self.k_components)
         
         # 投影并重构
         weights = exercise_1.project(img_flat, k_recon)
@@ -420,6 +492,13 @@ class FaceRecognitionApp(QWidget):
 
     def reset_all(self):
         """重置所有状态"""
+        # 停止视频重构
+        if hasattr(self, 'video_recon_running') and self.video_recon_running:
+            self.video_recon_running = False
+            self.btn_video_recon.setText("🎬 视频重构")
+            if hasattr(self, 'video_recon_timer'):
+                self.video_recon_timer.stop()
+        
         self.is_camera_running = True
         self.captured_face = None
         self.masked_face = None
@@ -447,6 +526,11 @@ class FaceRecognitionApp(QWidget):
 
     def closeEvent(self, event):
         """关闭事件"""
+        # 停止视频重构
+        if hasattr(self, 'video_recon_running'):
+            self.video_recon_running = False
+        if hasattr(self, 'video_recon_timer'):
+            self.video_recon_timer.stop()
         self.cap.release()
         event.accept()
 

@@ -79,6 +79,7 @@ eigenvalues = np.maximum(np.real(eigenvalues), 1e-10)
 cumulative_energy = np.cumsum(eigenvalues) / np.sum(eigenvalues)
 # 找到保留 95% 能量所需的主成分数
 n_components_95 = np.searchsorted(cumulative_energy, 0.95) + 1
+n_components_90 = np.searchsorted(cumulative_energy, 0.90) + 1
 n_components = n_samples  # 保留全部用于灵活性
 
 print(f"[OK] PCA calculation complete")

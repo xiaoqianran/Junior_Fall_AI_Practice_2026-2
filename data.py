@@ -5,10 +5,10 @@ import matplotlib.pyplot as plt
 import math
 
 # === 配置参数 ===
-# 人脸识别使用较小的图像尺寸以提高效率和准确性
-# 标准 Eigenfaces 通常使用 92x112 或 100x100 左右的尺寸
-FACE_WIDTH = 100   # 人脸区域宽度
-FACE_HEIGHT = 120  # 人脸区域高度 (略高于宽度，符合人脸比例)
+# 按照实验要求，图像尺寸统一为 480x640 (307200 像素)
+# 训练矩阵 X_training 维度为 307200 x 16
+FACE_WIDTH = 480   # 人脸区域宽度
+FACE_HEIGHT = 640  # 人脸区域高度
 TRAIN_DIR = 'training'
 VAL_DIR = 'validation'
 SAVE_FILE = 'data.npy'
@@ -27,6 +27,7 @@ eye_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_eye.xml
 def preprocess_face(face_img):
     """
     对人脸图像进行预处理：
+    人脸图像（非均匀光照
     1. CLAHE 增强对比度
     2. 归一化到 0-255
     """
@@ -234,8 +235,8 @@ def process_data():
     print("人脸数据预处理")
     print("=" * 50)
     
-    # 处理训练集 (开启增强)
-    X_training, train_names = load_images_from_folder(TRAIN_DIR, augment=True)
+    # 处理训练集 (不开启增强，保持 16 张原始图片)
+    X_training, train_names = load_images_from_folder(TRAIN_DIR, augment=False)
     
     # 处理验证集 (不增强)
     X_validation, val_names = load_images_from_folder(VAL_DIR, augment=False)

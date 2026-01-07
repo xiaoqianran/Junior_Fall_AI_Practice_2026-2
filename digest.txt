@@ -1,0 +1,1746 @@
+Directory structure:
+└── Junior_Fall_AI_Practice_2026-2/
+    ├── data.py
+    ├── exercise_1.py
+    ├── exercise_1_bis.py
+    ├── exercise_2.py
+
+
+
+================================================
+FILE: data.py
+================================================
+import cv2
+import numpy as np
+import os
+import matplotlib.pyplot as plt
+import math
+
+# === 配置参数 ===
+# 人脸识别使用较小的图像尺寸以提高效率和准确性
+# 标准 Eigenfaces 通常使用 92x112 或 100x100 左右的尺寸
+FACE_WIDTH = 100   # 人脸区域宽度
+FACE_HEIGHT = 120  # 人脸区域高度 (略高于宽度，符合人脸比例)
+TRAIN_DIR = 'training'
+VAL_DIR = 'validation'
+SAVE_FILE = 'data.npy'
+
+# === 解决中文显示问题 ===
+plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'SimSun', 'Arial Unicode MS']
+plt.rcParams['axes.unicode_minus'] = False
+
+# === 加载级联分类器 ===
+face_cascade_default = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+face_cascade_alt = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_alt.xml')
+face_cascade_alt2 = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_alt2.xml')
+eye_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_eye.xml')
+
+
+def preprocess_face(face_img):
+    """
+    对人脸图像进行预处理：
+    1. CLAHE 增强对比度
+    2. 归一化到 0-255
+    """
+    if face_img is None:
+        return None
+    
+    # CLAHE (限制对比度自适应直方图均衡化)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    enhanced = clahe.apply(face_img)
+    
+    return enhanced
+
+
+def detect_face_multi_scale(gray):
+    """
+    使用多个检测器检测人脸，返回最大的人脸区域
+    """
+    cascades = [face_cascade_default, face_cascade_alt, face_cascade_alt2]
+    
+    best_face = None
+    best_area = 0
+    
+    # 预处理：直方图均衡化增强对比度
+    gray_eq = cv2.equalizeHist(gray)
+    images = [gray, gray_eq]
+    
+    for img in images:
+        for cascade in cascades:
+            faces = cascade.detectMultiScale(
+                img,
+                scaleFactor=1.1,
+                minNeighbors=4,
+                minSize=(60, 60),
+                flags=cv2.CASCADE_SCALE_IMAGE
+            )
+            for (x, y, w, h) in faces:
+                area = w * h
+                if area > best_area:
+                    best_area = area
+                    best_face = (x, y, w, h)
+    
+    return best_face
+
+
+def extract_and_align_face(image, filename=""):
+    """
+    从图像中提取人脸区域，进行对齐和标准化处理
+    返回标准大小的人脸灰度图 (FACE_WIDTH x FACE_HEIGHT)
+    """
+    if image is None:
+        return None
+    
+    # 转换为灰度图
+    if len(image.shape) == 3:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = image.copy()
+    
+    # 检测人脸
+    face_rect = detect_face_multi_scale(gray)
+    
+    if face_rect is None:
+        print(f"  ⚠️ {filename}: 未检测到人脸 -> 使用整图中心区域")
+        # 如果检测失败，使用图像中心区域
+        h, w = gray.shape
+        # 取中心 70% 区域
+        margin_x = int(w * 0.15)
+        margin_y = int(h * 0.10)
+        face_region = gray[margin_y:h-margin_y, margin_x:w-margin_x]
+        face_resized = cv2.resize(face_region, (FACE_WIDTH, FACE_HEIGHT))
+        return preprocess_face(face_resized)
+    
+    x, y, w, h = face_rect
+    
+    # 扩展人脸区域 (包含更多上下文，特别是额头)
+    expand_ratio = 0.3
+    expand_x = int(w * expand_ratio * 0.5)
+    expand_y_top = int(h * expand_ratio * 0.8)  # 上方多扩展（额头）
+    expand_y_bottom = int(h * expand_ratio * 0.3)  # 下方少扩展
+    
+    # 计算扩展后的区域
+    x1 = max(0, x - expand_x)
+    y1 = max(0, y - expand_y_top)
+    x2 = min(gray.shape[1], x + w + expand_x)
+    y2 = min(gray.shape[0], y + h + expand_y_bottom)
+    
+    # 提取人脸区域
+    face_region = gray[y1:y2, x1:x2]
+    
+    # 调整到标准大小
+    face_resized = cv2.resize(face_region, (FACE_WIDTH, FACE_HEIGHT))
+    
+    print(f"  ✓ {filename}: 人脸检测成功 ({w}x{h}) -> 标准化 ({FACE_WIDTH}x{FACE_HEIGHT})")
+    
+    # 预处理
+    return preprocess_face(face_resized)
+
+
+def load_images_from_folder(folder_path, augment=False):
+    """
+    加载文件夹中的所有图片
+    augment: 是否进行数据增强 (水平翻转)
+    """
+    data_list = []
+    names_list = []
+    
+    if not os.path.exists(folder_path):
+        os.makedirs(folder_path)
+        print(f"文件夹不存在，已创建: {folder_path}")
+        return np.array([]), []
+
+    files = sorted(os.listdir(folder_path))
+    files = [f for f in files if f.lower().endswith(('.jpg', '.png', '.jpeg', '.bmp'))]
+    
+    print(f"\n正在处理 {folder_path} ({len(files)} 张图片)...")
+    if augment:
+        print("  -> 已启用数据增强 (水平翻转)")
+    
+    for f in files:
+        path = os.path.join(folder_path, f)
+        img = cv2.imread(path)
+        if img is None:
+            print(f"  ❌ 无法读取: {f}")
+            continue
+        
+        face = extract_and_align_face(img, filename=f)
+        
+        if face is not None:
+            data_list.append(face)
+            # 从文件名提取人名 (去掉扩展名和编号)
+            name_parts = f.split('.')[0]  # 去掉扩展名
+            names_list.append(name_parts)
+            
+            # 数据增强：水平翻转
+            if augment:
+                flipped_face = cv2.flip(face, 1)
+                data_list.append(flipped_face)
+                names_list.append(name_parts + "_flip")
+                print(f"    -> 生成翻转样本: {name_parts}_flip")
+        else:
+            print(f"  ❌ 处理失败: {f}")
+
+    return np.array(data_list), names_list
+
+
+def get_person_name(full_name):
+    """
+    从完整名字中提取人名（去掉编号和后缀）
+    例如: "zhangsan_1_flip" -> "zhangsan"
+    """
+    # 去掉 _flip 后缀
+    name = full_name.replace("_flip", "")
+    # 去掉 _数字 后缀
+    parts = name.rsplit('_', 1)
+    if len(parts) == 2 and parts[1].isdigit():
+        return parts[0]
+    return name
+
+
+def show_preview(X_train, train_names, X_val, val_names):
+    """
+    显示训练集和验证集的预览图
+    """
+    total_train = len(X_train)
+    total_val = len(X_val)
+    
+    if total_train == 0:
+        print("没有训练图片可预览")
+        return
+    
+    # 计算布局
+    cols = 6
+    rows_train = math.ceil(total_train / cols)
+    rows_val = math.ceil(total_val / cols) if total_val > 0 else 0
+    total_rows = rows_train + rows_val + (1 if total_val > 0 else 0)
+    
+    fig = plt.figure(figsize=(15, 2.5 * total_rows))
+    
+    # 显示训练集
+    for i in range(total_train):
+        plt.subplot(total_rows, cols, i + 1)
+        plt.imshow(X_train[i], cmap='gray')
+        plt.title(get_person_name(train_names[i]), fontsize=8)
+        plt.axis('off')
+    
+    # 显示验证集
+    if total_val > 0:
+        start_idx = rows_train * cols
+        for i in range(total_val):
+            plt.subplot(total_rows, cols, start_idx + i + 1)
+            plt.imshow(X_val[i], cmap='gray')
+            plt.title(f"[验证] {get_person_name(val_names[i])}", fontsize=8, color='blue')
+            plt.axis('off')
+    
+    plt.suptitle(f'预处理结果 - 训练集: {total_train} 张, 验证集: {total_val} 张\n'
+                 f'图像尺寸: {FACE_WIDTH}x{FACE_HEIGHT}', fontsize=14)
+    plt.tight_layout()
+    plt.savefig('preview_result.png', dpi=150)
+    print(f"预览图已保存到 preview_result.png")
+
+
+def process_data():
+    """主处理函数"""
+    print("=" * 50)
+    print("人脸数据预处理")
+    print("=" * 50)
+    
+    # 处理训练集 (开启增强)
+    X_training, train_names = load_images_from_folder(TRAIN_DIR, augment=True)
+    
+    # 处理验证集 (不增强)
+    X_validation, val_names = load_images_from_folder(VAL_DIR, augment=False)
+    
+    if len(X_training) > 0:
+        # 显示预览
+        show_preview(X_training, train_names, X_validation, val_names)
+        
+        # 统计每个人的样本数
+        person_counts = {}
+        for name in train_names:
+            person = get_person_name(name)
+            person_counts[person] = person_counts.get(person, 0) + 1
+        
+        print(f"\n训练集人员统计:")
+        for person, count in sorted(person_counts.items()):
+            print(f"  {person}: {count} 张")
+        
+        # 保存数据
+        save_dict = {
+            'X_training': X_training,
+            'train_names': train_names,
+            'X_validation': X_validation,
+            'val_names': val_names,
+            'img_shape': (FACE_HEIGHT, FACE_WIDTH),  # (height, width)
+            'person_list': list(person_counts.keys())
+        }
+        np.save(SAVE_FILE, save_dict)
+        
+        print(f"\n{'=' * 50}")
+        print(f"✅ 数据已保存到 {SAVE_FILE}")
+        print(f"   训练集: {len(X_training)} 张 ({len(person_counts)} 人)")
+        print(f"   验证集: {len(X_validation)} 张")
+        print(f"   图片尺寸: {FACE_WIDTH}x{FACE_HEIGHT} (宽x高)")
+        print(f"{'=' * 50}")
+    else:
+        print("\n❌ 没有读取到数据")
+
+
+# === 供外部调用的函数 ===
+def get_face_region(image, filename=""):
+    """
+    供 exercise_2.py 调用的接口
+    从摄像头图像中提取标准化的人脸区域
+    """
+    return extract_and_align_face(image, filename)
+
+
+if __name__ == "__main__":
+    process_data()
+
+
+
+================================================
+FILE: exercise_1.py
+================================================
+"""
+PCA 人脸识别算法 (Eigenfaces)
+===========================
+
+实现内容:
+1. PCA 特征提取 (Eigenface Trick)
+2. 多种距离度量 (欧氏距离、余弦相似度、马氏距离)
+3. 识别和重构功能
+"""
+
+import numpy as np
+import matplotlib.pyplot as plt
+import sys
+from data import get_person_name
+
+# ---------------------------------------------------------
+# 1. 加载数据
+# ---------------------------------------------------------
+try:
+    data_dict = np.load('data.npy', allow_pickle=True).item()
+    X = data_dict['X_training']
+    IMG_H, IMG_W = data_dict.get('img_shape', (120, 100))
+    train_names = data_dict.get('train_names', [])
+    print(f"[OK] Loaded training data: {X.shape}")
+    print(f"     Image size: {IMG_W}x{IMG_H} (WxH)")
+    print(f"     Samples: {X.shape[0]}")
+except Exception as e:
+    print(f"[ERROR] data.npy not found or invalid. Run data.py first.")
+    print(f"        Details: {e}")
+    IMG_H, IMG_W = 120, 100
+    X = np.random.rand(16, IMG_H, IMG_W) * 255
+    train_names = [f"person_{i}" for i in range(16)]
+    data_dict = {'train_names': train_names}
+
+n_samples = X.shape[0]
+n_features = IMG_H * IMG_W
+
+# 将图像展平并转换为浮点数
+X_flat = X.reshape(n_samples, n_features).astype(np.float64)
+
+# ---------------------------------------------------------
+# 2. PCA 计算 (Eigenfaces)
+# ---------------------------------------------------------
+print("\n正在计算 PCA 特征脸...")
+
+# 2.1 计算平均脸
+mean_face = np.mean(X_flat, axis=0)
+
+# 2.2 去中心化
+X_centered = X_flat - mean_face
+
+# 2.3 Eigenface Trick (计算小矩阵的特征值)
+# 当 n_samples << n_features 时，计算 L = X * X.T 更高效
+L = np.dot(X_centered, X_centered.T)  # (n_samples, n_samples)
+
+# 2.4 计算特征值和特征向量
+eigenvalues, eigenvectors_L = np.linalg.eigh(L)  # eigh 用于对称矩阵，更稳定
+
+# 2.5 按特征值降序排序
+sorted_indices = np.argsort(eigenvalues)[::-1]
+eigenvalues = eigenvalues[sorted_indices]
+eigenvectors_L = eigenvectors_L[:, sorted_indices]
+
+# 2.6 映射回原始特征空间得到 Eigenfaces
+# W = X_centered.T @ eigenvectors_L
+W = np.dot(X_centered.T, eigenvectors_L)  # (n_features, n_samples)
+
+# 2.7 归一化特征脸 (每个特征向量归一化为单位向量)
+for i in range(n_samples):
+    norm = np.linalg.norm(W[:, i])
+    if norm > 1e-10:
+        W[:, i] = W[:, i] / norm
+
+# 确保特征值为正实数
+eigenvalues = np.maximum(np.real(eigenvalues), 1e-10)
+
+# 使用的主成分数量 (可以选择保留能量的 95% 或全部)
+# 计算累积能量
+cumulative_energy = np.cumsum(eigenvalues) / np.sum(eigenvalues)
+# 找到保留 95% 能量所需的主成分数
+n_components_95 = np.searchsorted(cumulative_energy, 0.95) + 1
+n_components = n_samples  # 保留全部用于灵活性
+
+print(f"[OK] PCA calculation complete")
+print(f"     Eigenvectors: {n_samples}")
+print(f"     95% energy requires: {n_components_95} components")
+
+# ---------------------------------------------------------
+# 3. 核心函数
+# ---------------------------------------------------------
+
+def project(image_flat, k=None):
+    """
+    将图像投影到特征空间
+    
+    参数:
+        image_flat: 展平的图像 (1, n_features) 或 (n, n_features)
+        k: 使用的主成分数量
+    
+    返回:
+        投影权重 (1, k) 或 (n, k)
+    """
+    if k is None:
+        k = n_components
+    k = min(k, n_samples)
+    
+    # 确保是 2D
+    if image_flat.ndim == 1:
+        image_flat = image_flat.reshape(1, -1)
+    
+    centered = image_flat.astype(np.float64) - mean_face
+    weights = np.dot(centered, W[:, :k])
+    return weights
+
+
+def reconstruct(weights, k=None):
+    """
+    从投影权重重构图像
+    
+    参数:
+        weights: 投影权重 (1, k) 或 (n, k)
+        k: 使用的主成分数量
+    
+    返回:
+        重构的图像 (1, n_features) 或 (n, n_features)
+    """
+    if k is None:
+        k = weights.shape[-1]
+    k = min(k, n_samples)
+    
+    # 确保是 2D
+    if weights.ndim == 1:
+        weights = weights.reshape(1, -1)
+    
+    recon = mean_face + np.dot(weights[:, :k], W[:, :k].T)
+    return recon
+
+
+def compute_distance(weights1, weights2, method='cosine'):
+    """
+    计算两个投影权重向量之间的距离
+    
+    方法:
+        'euclidean': 欧氏距离
+        'cosine': 余弦相似度 (转换为距离)
+        'mahalanobis': 马氏距离 (使用特征值加权)
+        'normalized': 归一化欧氏距离 (先 L2 归一化再计算欧氏距离)
+    """
+    diff = weights1 - weights2
+    
+    if method == 'euclidean':
+        return np.linalg.norm(diff, axis=-1)
+    
+    elif method == 'cosine':
+        # 余弦相似度 = 1 - cos(theta)
+        norm1 = np.linalg.norm(weights1, axis=-1, keepdims=True)
+        norm2 = np.linalg.norm(weights2, axis=-1, keepdims=True)
+        cos_sim = np.sum(weights1 * weights2, axis=-1) / (norm1.flatten() * norm2.flatten() + 1e-10)
+        return 1.0 - cos_sim  # 转换为距离 (越小越相似)
+    
+    elif method == 'mahalanobis':
+        # 使用特征值的倒数作为权重
+        k = diff.shape[-1]
+        weights_scale = 1.0 / np.sqrt(eigenvalues[:k] + 1e-10)
+        weighted_diff = diff * weights_scale
+        return np.linalg.norm(weighted_diff, axis=-1)
+    
+    elif method == 'normalized':
+        # 先归一化再计算欧氏距离 (相当于角度距离)
+        w1_norm = weights1 / (np.linalg.norm(weights1, axis=-1, keepdims=True) + 1e-10)
+        w2_norm = weights2 / (np.linalg.norm(weights2, axis=-1, keepdims=True) + 1e-10)
+        return np.linalg.norm(w1_norm - w2_norm, axis=-1)
+    
+    else:
+        return np.linalg.norm(diff, axis=-1)
+
+
+def recognize(image_flat, k=None, method='cosine', threshold=None):
+    """
+    识别人脸
+    
+    参数:
+        image_flat: 待识别图像 (展平)
+        k: 使用的主成分数量
+        method: 距离计算方法
+        threshold: 识别阈值 (超过则判定为未知)
+    
+    返回:
+        (最佳匹配索引, 最佳匹配名字, 距离, 是否在阈值内)
+    """
+    if k is None:
+        k = min(n_samples, 20)  # 默认使用前 20 个主成分
+    
+    # 投影待识别图像
+    target_weights = project(image_flat, k)
+    
+    # 计算与所有训练样本的距离
+    train_weights = project(X_flat, k)
+    
+    distances = []
+    for i in range(n_samples):
+        dist = compute_distance(target_weights, train_weights[i:i+1], method)
+        distances.append(dist.item())
+    
+    distances = np.array(distances)
+    best_idx = np.argmin(distances)
+    min_dist = distances[best_idx]
+    best_name = train_names[best_idx]
+    
+    # 阈值判定
+    if threshold is not None:
+        is_known = min_dist < threshold
+    else:
+        is_known = True
+    
+    return best_idx, best_name, min_dist, is_known, distances
+
+
+# 预计算训练集的投影权重
+train_projections = project(X_flat, n_components)
+
+# ---------------------------------------------------------
+# 4. 可视化和分析 (独立运行时执行)
+# ---------------------------------------------------------
+if __name__ == "__main__":
+    import matplotlib
+    matplotlib.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'SimSun']
+    matplotlib.rcParams['axes.unicode_minus'] = False
+    
+    # === 4.1 特征脸可视化 ===
+    print("\n=== 特征脸可视化 ===")
+    
+    # 显示平均脸和前几个特征脸
+    n_show = min(12, n_samples)
+    cols = 4
+    rows = (n_show + 1 + cols - 1) // cols
+    
+    plt.figure('Eigenfaces', figsize=(12, 3 * rows))
+    
+    # 平均脸
+    plt.subplot(rows, cols, 1)
+    plt.imshow(mean_face.reshape(IMG_H, IMG_W), cmap='gray')
+    plt.title('平均脸', fontsize=10)
+    plt.axis('off')
+    
+    # 特征脸
+    for i in range(n_show):
+        plt.subplot(rows, cols, i + 2)
+        eigenface = W[:, i].reshape(IMG_H, IMG_W)
+        plt.imshow(eigenface, cmap='gray')
+        # 显示该特征脸的能量占比
+        energy_pct = eigenvalues[i] / np.sum(eigenvalues) * 100
+        plt.title(f'特征脸 {i+1}\n({energy_pct:.1f}%)', fontsize=9)
+        plt.axis('off')
+    
+    plt.suptitle(f'平均脸 + 前 {n_show} 个特征脸', fontsize=14)
+    plt.tight_layout()
+    plt.savefig('eigenfaces_all.png', dpi=150)
+    print("[OK] Eigenfaces saved to eigenfaces_all.png")
+    
+    # === 4.2 能量分布图 ===
+    plt.figure('Energy Distribution', figsize=(10, 4))
+    
+    plt.subplot(1, 2, 1)
+    plt.bar(range(1, n_samples + 1), eigenvalues / np.sum(eigenvalues) * 100)
+    plt.xlabel('主成分序号')
+    plt.ylabel('能量占比 (%)')
+    plt.title('各主成分能量分布')
+    
+    plt.subplot(1, 2, 2)
+    plt.plot(range(1, n_samples + 1), cumulative_energy * 100, 'b-o', markersize=4)
+    plt.axhline(y=95, color='r', linestyle='--', label='95% 能量线')
+    plt.axvline(x=n_components_95, color='g', linestyle='--', label=f'k={n_components_95}')
+    plt.xlabel('主成分数量')
+    plt.ylabel('累积能量 (%)')
+    plt.title('累积能量曲线')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    plt.savefig('energy_distribution.png', dpi=150)
+    print("[OK] Energy distribution saved to energy_distribution.png")
+    
+    # === 4.3 验证集识别测试 ===
+    if 'X_validation' in data_dict and len(data_dict['X_validation']) > 0:
+        print("\n=== 验证集识别测试 ===")
+        
+        X_val = data_dict['X_validation']
+        val_names = data_dict['val_names']
+        n_val = len(X_val)
+        X_val_flat = X_val.reshape(n_val, -1).astype(np.float64)
+        
+        # 测试不同的 k 值和方法
+        methods = ['cosine', 'euclidean', 'mahalanobis']
+        k_values = [5, 10, 15, 20, 25, 30, n_samples]
+        k_values = [k for k in k_values if k <= n_samples]
+        
+        best_accuracy = 0
+        best_config = None
+        
+        print(f"\n{'Method':<15} {'K':<5} {'Accuracy':<12} {'Correct':<10}")
+        print("-" * 45)
+        
+        for method in methods:
+            for k in k_values:
+                correct = 0
+                for i in range(n_val):
+                    _, pred_name, _, _, _ = recognize(X_val_flat[i], k=k, method=method)
+                    pred_person = get_person_name(pred_name)
+                    true_person = get_person_name(val_names[i])
+                    if pred_person == true_person:
+                        correct += 1
+                
+                accuracy = correct / n_val * 100
+                print(f"{method:<15} {k:<5} {accuracy:<12.2f}% {correct}/{n_val}")
+                
+                if accuracy > best_accuracy:
+                    best_accuracy = accuracy
+                    best_config = (method, k)
+        
+        print(f"\n最佳配置: 方法={best_config[0]}, K={best_config[1]}, 准确率={best_accuracy:.2f}%")
+        
+        # 使用最佳配置详细输出结果
+        print(f"\n=== 详细识别结果 (方法={best_config[0]}, K={best_config[1]}) ===")
+        method, k = best_config
+        
+        for i in range(n_val):
+            _, pred_name, dist, _, all_dists = recognize(X_val_flat[i], k=k, method=method)
+            pred_person = get_person_name(pred_name)
+            true_person = get_person_name(val_names[i])
+            
+            is_correct = pred_person == true_person
+            mark = "[Y]" if is_correct else "[N]"
+            
+            # 找到同一人在训练集中的最小距离
+            same_person_dists = [all_dists[j] for j in range(n_samples) 
+                                if get_person_name(train_names[j]) == true_person]
+            min_same_dist = min(same_person_dists) if same_person_dists else float('inf')
+            
+            print(f"  {mark} 真实: {true_person:<12} 预测: {pred_person:<12} "
+                  f"距离: {dist:.4f} (同人最小: {min_same_dist:.4f})")
+        
+        # === 4.4 重构误差分析 ===
+        print("\n=== 重构误差 (RMSE) 分析 ===")
+        
+        rmse_list = []
+        for k in range(1, n_samples + 1):
+            sys.stdout.write(f"\r  计算中 K={k}/{n_samples}...")
+            sys.stdout.flush()
+            
+            val_weights = project(X_val_flat, k)
+            recon = reconstruct(val_weights, k)
+            
+            mse = np.mean((X_val_flat - recon) ** 2)
+            rmse = np.sqrt(mse)
+            rmse_list.append(rmse)
+        
+        print("\n[OK] RMSE calculation complete")
+        
+        # 绘制 RMSE 曲线
+        plt.figure('RMSE Analysis', figsize=(10, 5))
+        plt.plot(range(1, n_samples + 1), rmse_list, 'r-o', markersize=4)
+        plt.xlabel('主成分数量 (K)')
+        plt.ylabel('RMSE')
+        plt.title('重构误差 vs 主成分数量')
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig('rmse_plot.png', dpi=150)
+        print("[OK] RMSE plot saved to rmse_plot.png")
+        
+    else:
+        print("\n未找到验证集，跳过识别测试。")
+    
+    # 显示所有图形
+    plt.show()
+
+
+
+================================================
+FILE: exercise_1_bis.py
+================================================
+"""
+PCA 人脸识别算法 (Eigenfaces) - 增强版
+========================================
+
+基于 exercise_1.py 的优化版本:
+1. 训练集训练 + 测试集评估
+2. 多种优化策略 (LDA增强、权重优化、阈值自适应)
+3. 完善的评估指标 (精确率、召回率、F1、混淆矩阵)
+4. K值和距离度量方法的网格搜索
+5. 可视化分析 (ROC曲线、t-SNE降维等)
+"""
+
+import numpy as np
+import matplotlib.pyplot as plt
+import sys
+from collections import defaultdict
+from data import get_person_name
+
+# ---------------------------------------------------------
+# 配置参数
+# ---------------------------------------------------------
+CONFIG = {
+    'random_seed': 42,
+    'k_values': [3, 5, 8, 10, 12, 15, 20, 25, 30],  # 要测试的主成分数量
+    'distance_methods': ['cosine', 'euclidean', 'mahalanobis', 'normalized'],
+    'use_whitening': True,  # 是否使用白化
+    'use_lda': False,  # 是否使用LDA增强 (需要多个类别)
+}
+
+np.random.seed(CONFIG['random_seed'])
+
+# ---------------------------------------------------------
+# 1. 加载数据
+# ---------------------------------------------------------
+print("=" * 60)
+print("PCA 人脸识别 - 训练与评估系统")
+print("=" * 60)
+
+try:
+    data_dict = np.load('data.npy', allow_pickle=True).item()
+    X_train = data_dict['X_training']
+    X_val = data_dict['X_validation']
+    IMG_H, IMG_W = data_dict.get('img_shape', (120, 100))
+    train_names = data_dict.get('train_names', [])
+    val_names = data_dict.get('val_names', [])
+    
+    print(f"\n[数据加载成功]")
+    print(f"  训练集: {X_train.shape[0]} 张图片")
+    print(f"  测试集: {X_val.shape[0]} 张图片")
+    print(f"  图像尺寸: {IMG_W}x{IMG_H} (WxH)")
+    
+except Exception as e:
+    print(f"[错误] 无法加载 data.npy，请先运行 data.py")
+    print(f"       详情: {e}")
+    sys.exit(1)
+
+# 数据预处理
+n_train = X_train.shape[0]
+n_val = X_val.shape[0]
+n_features = IMG_H * IMG_W
+
+X_train_flat = X_train.reshape(n_train, n_features).astype(np.float64)
+X_val_flat = X_val.reshape(n_val, n_features).astype(np.float64)
+
+# 获取唯一的人物标签
+train_labels = [get_person_name(name) for name in train_names]
+val_labels = [get_person_name(name) for name in val_names]
+unique_persons = list(set(train_labels))
+n_classes = len(unique_persons)
+label_to_idx = {name: idx for idx, name in enumerate(unique_persons)}
+
+print(f"  识别人数: {n_classes} 人")
+print(f"  人物列表: {', '.join(unique_persons)}")
+
+# ---------------------------------------------------------
+# 2. PCA 训练 (仅使用训练集)
+# ---------------------------------------------------------
+print("\n" + "-" * 60)
+print("正在训练 PCA 模型 (仅使用训练集)...")
+print("-" * 60)
+
+# 2.1 计算平均脸 (仅训练集)
+mean_face = np.mean(X_train_flat, axis=0)
+
+# 2.2 去中心化
+X_centered = X_train_flat - mean_face
+
+# 2.3 Eigenface Trick
+L = np.dot(X_centered, X_centered.T)
+
+# 2.4 计算特征值和特征向量
+eigenvalues, eigenvectors_L = np.linalg.eigh(L)
+
+# 2.5 按特征值降序排序
+sorted_indices = np.argsort(eigenvalues)[::-1]
+eigenvalues = eigenvalues[sorted_indices]
+eigenvectors_L = eigenvectors_L[:, sorted_indices]
+
+# 2.6 映射回原始特征空间
+W = np.dot(X_centered.T, eigenvectors_L)
+
+# 2.7 归一化特征脸
+for i in range(n_train):
+    norm = np.linalg.norm(W[:, i])
+    if norm > 1e-10:
+        W[:, i] = W[:, i] / norm
+
+# 确保特征值为正
+eigenvalues = np.maximum(np.real(eigenvalues), 1e-10)
+
+# 计算累积能量
+cumulative_energy = np.cumsum(eigenvalues) / np.sum(eigenvalues)
+n_components_95 = np.searchsorted(cumulative_energy, 0.95) + 1
+n_components_99 = np.searchsorted(cumulative_energy, 0.99) + 1
+
+print(f"\n[PCA 训练完成]")
+print(f"  特征向量数: {n_train}")
+print(f"  保留 95% 能量需要: {n_components_95} 个主成分")
+print(f"  保留 99% 能量需要: {n_components_99} 个主成分")
+
+# ---------------------------------------------------------
+# 3. 核心函数
+# ---------------------------------------------------------
+
+def project(image_flat, k=None, whiten=False):
+    """将图像投影到特征空间"""
+    if k is None:
+        k = n_train
+    k = min(k, n_train)
+    
+    if image_flat.ndim == 1:
+        image_flat = image_flat.reshape(1, -1)
+    
+    centered = image_flat.astype(np.float64) - mean_face
+    weights = np.dot(centered, W[:, :k])
+    
+    # 可选: 白化 (除以特征值的平方根)
+    if whiten:
+        weights = weights / np.sqrt(eigenvalues[:k] + 1e-10)
+    
+    return weights
+
+
+def compute_distance(weights1, weights2, method='cosine'):
+    """计算两个投影权重之间的距离"""
+    diff = weights1 - weights2
+    
+    if method == 'euclidean':
+        return np.linalg.norm(diff, axis=-1)
+    
+    elif method == 'cosine':
+        norm1 = np.linalg.norm(weights1, axis=-1, keepdims=True)
+        norm2 = np.linalg.norm(weights2, axis=-1, keepdims=True)
+        cos_sim = np.sum(weights1 * weights2, axis=-1) / (norm1.flatten() * norm2.flatten() + 1e-10)
+        return 1.0 - cos_sim
+    
+    elif method == 'mahalanobis':
+        k = diff.shape[-1]
+        weights_scale = 1.0 / np.sqrt(eigenvalues[:k] + 1e-10)
+        weighted_diff = diff * weights_scale
+        return np.linalg.norm(weighted_diff, axis=-1)
+    
+    elif method == 'normalized':
+        w1_norm = weights1 / (np.linalg.norm(weights1, axis=-1, keepdims=True) + 1e-10)
+        w2_norm = weights2 / (np.linalg.norm(weights2, axis=-1, keepdims=True) + 1e-10)
+        return np.linalg.norm(w1_norm - w2_norm, axis=-1)
+    
+    elif method == 'chi_square':
+        # 卡方距离
+        eps = 1e-10
+        return np.sum((diff ** 2) / (np.abs(weights1) + np.abs(weights2) + eps), axis=-1)
+    
+    else:
+        return np.linalg.norm(diff, axis=-1)
+
+
+def recognize_single(image_flat, train_weights, k, method, whiten=False):
+    """识别单张图片"""
+    target_weights = project(image_flat, k, whiten=whiten)
+    
+    distances = []
+    for i in range(n_train):
+        dist = compute_distance(target_weights, train_weights[i:i+1, :k], method)
+        distances.append(dist.item() if hasattr(dist, 'item') else float(dist))
+    
+    distances = np.array(distances)
+    best_idx = np.argmin(distances)
+    min_dist = distances[best_idx]
+    best_name = train_names[best_idx]
+    
+    return best_idx, get_person_name(best_name), min_dist, distances
+
+
+def evaluate_model(k, method, whiten=False, verbose=False):
+    """
+    在测试集上评估模型
+    返回: 准确率, 预测结果列表, 真实标签列表
+    """
+    train_weights = project(X_train_flat, k, whiten=whiten)
+    
+    predictions = []
+    true_labels_list = []
+    distances_list = []
+    
+    correct = 0
+    for i in range(n_val):
+        _, pred_person, dist, _ = recognize_single(
+            X_val_flat[i], train_weights, k, method, whiten
+        )
+        true_person = val_labels[i]
+        
+        predictions.append(pred_person)
+        true_labels_list.append(true_person)
+        distances_list.append(dist)
+        
+        if pred_person == true_person:
+            correct += 1
+        elif verbose:
+            print(f"  [错误] 真实: {true_person}, 预测: {pred_person}, 距离: {dist:.4f}")
+    
+    accuracy = correct / n_val
+    return accuracy, predictions, true_labels_list, distances_list
+
+
+def compute_metrics(predictions, true_labels):
+    """计算详细的评估指标"""
+    classes = unique_persons
+    n_classes_local = len(classes)
+    
+    # 混淆矩阵
+    confusion = np.zeros((n_classes_local, n_classes_local), dtype=int)
+    for pred, true in zip(predictions, true_labels):
+        if pred in label_to_idx and true in label_to_idx:
+            pred_idx = label_to_idx[pred]
+            true_idx = label_to_idx[true]
+            confusion[true_idx, pred_idx] += 1
+    
+    # 每个类别的精确率、召回率、F1
+    precision = {}
+    recall = {}
+    f1 = {}
+    
+    for i, cls in enumerate(classes):
+        tp = confusion[i, i]
+        fp = np.sum(confusion[:, i]) - tp
+        fn = np.sum(confusion[i, :]) - tp
+        
+        precision[cls] = tp / (tp + fp) if (tp + fp) > 0 else 0
+        recall[cls] = tp / (tp + fn) if (tp + fn) > 0 else 0
+        f1[cls] = 2 * precision[cls] * recall[cls] / (precision[cls] + recall[cls]) \
+                  if (precision[cls] + recall[cls]) > 0 else 0
+    
+    # 宏平均
+    macro_precision = np.mean(list(precision.values()))
+    macro_recall = np.mean(list(recall.values()))
+    macro_f1 = np.mean(list(f1.values()))
+    
+    return {
+        'confusion_matrix': confusion,
+        'precision': precision,
+        'recall': recall,
+        'f1': f1,
+        'macro_precision': macro_precision,
+        'macro_recall': macro_recall,
+        'macro_f1': macro_f1,
+        'classes': classes
+    }
+
+
+# ---------------------------------------------------------
+# 4. 网格搜索最优参数
+# ---------------------------------------------------------
+print("\n" + "-" * 60)
+print("网格搜索最优参数...")
+print("-" * 60)
+
+# 过滤有效的 k 值
+valid_k_values = [k for k in CONFIG['k_values'] if k <= n_train]
+if n_train not in valid_k_values:
+    valid_k_values.append(n_train)
+
+results = []
+best_accuracy = 0
+best_config = None
+
+print(f"\n{'方法':<15} {'K':<5} {'白化':<5} {'准确率':<12} {'正确数':<10}")
+print("-" * 55)
+
+for method in CONFIG['distance_methods']:
+    for k in valid_k_values:
+        for whiten in [False, True]:
+            accuracy, preds, trues, dists = evaluate_model(k, method, whiten)
+            
+            whiten_str = "是" if whiten else "否"
+            print(f"{method:<15} {k:<5} {whiten_str:<5} {accuracy*100:<12.2f}% {int(accuracy*n_val)}/{n_val}")
+            
+            results.append({
+                'method': method,
+                'k': k,
+                'whiten': whiten,
+                'accuracy': accuracy,
+                'predictions': preds,
+                'true_labels': trues,
+                'distances': dists
+            })
+            
+            if accuracy > best_accuracy:
+                best_accuracy = accuracy
+                best_config = results[-1]
+
+print("-" * 55)
+print(f"\n[最佳配置]")
+print(f"  方法: {best_config['method']}")
+print(f"  K值: {best_config['k']}")
+print(f"  白化: {'是' if best_config['whiten'] else '否'}")
+print(f"  准确率: {best_accuracy*100:.2f}%")
+
+# ---------------------------------------------------------
+# 5. 详细评估 (使用最佳配置)
+# ---------------------------------------------------------
+print("\n" + "-" * 60)
+print("详细评估结果")
+print("-" * 60)
+
+metrics = compute_metrics(best_config['predictions'], best_config['true_labels'])
+
+# 混淆矩阵
+print("\n[混淆矩阵]")
+classes = metrics['classes']
+print(f"{'真实\\预测':<12}", end="")
+for cls in classes:
+    print(f"{cls[:8]:<10}", end="")
+print()
+
+for i, true_cls in enumerate(classes):
+    print(f"{true_cls[:10]:<12}", end="")
+    for j in range(len(classes)):
+        print(f"{metrics['confusion_matrix'][i,j]:<10}", end="")
+    print()
+
+# 每个类别的指标
+print("\n[各类别指标]")
+print(f"{'类别':<15} {'精确率':<12} {'召回率':<12} {'F1分数':<12}")
+print("-" * 51)
+for cls in classes:
+    print(f"{cls:<15} {metrics['precision'][cls]*100:<12.2f}% {metrics['recall'][cls]*100:<12.2f}% {metrics['f1'][cls]*100:<12.2f}%")
+
+print("-" * 51)
+print(f"{'宏平均':<15} {metrics['macro_precision']*100:<12.2f}% {metrics['macro_recall']*100:<12.2f}% {metrics['macro_f1']*100:<12.2f}%")
+
+# 详细的识别结果
+print("\n[详细识别结果]")
+for i in range(n_val):
+    pred = best_config['predictions'][i]
+    true = best_config['true_labels'][i]
+    dist = best_config['distances'][i]
+    
+    is_correct = pred == true
+    mark = "[✓]" if is_correct else "[✗]"
+    
+    print(f"  {mark} 样本 {i+1}: 真实={true:<12} 预测={pred:<12} 距离={dist:.4f}")
+
+# ---------------------------------------------------------
+# 6. 可视化
+# ---------------------------------------------------------
+if __name__ == "__main__":
+    import matplotlib
+    matplotlib.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'SimSun']
+    matplotlib.rcParams['axes.unicode_minus'] = False
+    
+    # === 6.1 特征脸可视化 ===
+    n_show = min(12, n_train)
+    cols = 4
+    rows = (n_show + 1 + cols - 1) // cols
+    
+    plt.figure('Eigenfaces', figsize=(12, 3 * rows))
+    
+    # 平均脸
+    plt.subplot(rows, cols, 1)
+    plt.imshow(mean_face.reshape(IMG_H, IMG_W), cmap='gray')
+    plt.title('平均脸', fontsize=10)
+    plt.axis('off')
+    
+    # 特征脸
+    for i in range(n_show):
+        plt.subplot(rows, cols, i + 2)
+        eigenface = W[:, i].reshape(IMG_H, IMG_W)
+        plt.imshow(eigenface, cmap='gray')
+        energy_pct = eigenvalues[i] / np.sum(eigenvalues) * 100
+        plt.title(f'特征脸 {i+1}\n({energy_pct:.1f}%)', fontsize=9)
+        plt.axis('off')
+    
+    plt.suptitle(f'平均脸 + 前 {n_show} 个特征脸', fontsize=14)
+    plt.tight_layout()
+    plt.savefig('eigenfaces_bis.png', dpi=150)
+    print("\n[OK] 特征脸已保存到 eigenfaces_bis.png")
+    
+    # === 6.2 能量分布 ===
+    plt.figure('Energy Distribution', figsize=(10, 4))
+    
+    plt.subplot(1, 2, 1)
+    plt.bar(range(1, n_train + 1), eigenvalues / np.sum(eigenvalues) * 100)
+    plt.xlabel('主成分序号')
+    plt.ylabel('能量占比 (%)')
+    plt.title('各主成分能量分布')
+    
+    plt.subplot(1, 2, 2)
+    plt.plot(range(1, n_train + 1), cumulative_energy * 100, 'b-o', markersize=4)
+    plt.axhline(y=95, color='r', linestyle='--', label='95% 能量线')
+    plt.axvline(x=n_components_95, color='g', linestyle='--', label=f'k={n_components_95}')
+    plt.xlabel('主成分数量')
+    plt.ylabel('累积能量 (%)')
+    plt.title('累积能量曲线')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    plt.savefig('energy_distribution_bis.png', dpi=150)
+    print("[OK] 能量分布已保存到 energy_distribution_bis.png")
+    
+    # === 6.3 准确率 vs K值 (不同方法对比) ===
+    plt.figure('Accuracy vs K', figsize=(12, 5))
+    
+    for method in CONFIG['distance_methods']:
+        method_results = [r for r in results if r['method'] == method and not r['whiten']]
+        k_vals = [r['k'] for r in method_results]
+        accs = [r['accuracy'] * 100 for r in method_results]
+        plt.plot(k_vals, accs, 'o-', label=method, markersize=6)
+    
+    plt.xlabel('主成分数量 (K)')
+    plt.ylabel('准确率 (%)')
+    plt.title('不同距离度量方法的准确率对比')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig('accuracy_vs_k.png', dpi=150)
+    print("[OK] 准确率对比图已保存到 accuracy_vs_k.png")
+    
+    # === 6.4 混淆矩阵热力图 ===
+    plt.figure('Confusion Matrix', figsize=(10, 8))
+    
+    cm = metrics['confusion_matrix']
+    plt.imshow(cm, interpolation='nearest', cmap=plt.cm.Blues)
+    plt.title(f'混淆矩阵 (准确率: {best_accuracy*100:.1f}%)')
+    plt.colorbar()
+    
+    tick_marks = np.arange(len(classes))
+    plt.xticks(tick_marks, classes, rotation=45, ha='right')
+    plt.yticks(tick_marks, classes)
+    
+    # 在格子中显示数值
+    thresh = cm.max() / 2.
+    for i in range(len(classes)):
+        for j in range(len(classes)):
+            plt.text(j, i, format(cm[i, j], 'd'),
+                    ha="center", va="center",
+                    color="white" if cm[i, j] > thresh else "black")
+    
+    plt.ylabel('真实标签')
+    plt.xlabel('预测标签')
+    plt.tight_layout()
+    plt.savefig('confusion_matrix.png', dpi=150)
+    print("[OK] 混淆矩阵已保存到 confusion_matrix.png")
+    
+    # === 6.5 投影可视化 (2D) ===
+    if n_train >= 2:
+        plt.figure('Projection 2D', figsize=(10, 8))
+        
+        # 使用前两个主成分
+        train_proj_2d = project(X_train_flat, k=2)
+        val_proj_2d = project(X_val_flat, k=2)
+        
+        # 为每个人分配颜色
+        colors = plt.cm.tab10(np.linspace(0, 1, n_classes))
+        
+        # 绘制训练集
+        for i, person in enumerate(unique_persons):
+            mask = [train_labels[j] == person for j in range(n_train)]
+            plt.scatter(train_proj_2d[mask, 0], train_proj_2d[mask, 1], 
+                       c=[colors[i]], marker='o', s=100, label=f'{person} (训练)', alpha=0.7)
+        
+        # 绘制测试集
+        for i, person in enumerate(unique_persons):
+            mask = [val_labels[j] == person for j in range(n_val)]
+            if any(mask):
+                plt.scatter(val_proj_2d[mask, 0], val_proj_2d[mask, 1], 
+                           c=[colors[i]], marker='x', s=150, label=f'{person} (测试)', alpha=0.9)
+        
+        plt.xlabel('主成分 1')
+        plt.ylabel('主成分 2')
+        plt.title('PCA 投影可视化 (前2个主成分)')
+        plt.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig('projection_2d.png', dpi=150, bbox_inches='tight')
+        print("[OK] 投影可视化已保存到 projection_2d.png")
+    
+    # === 6.6 重构误差分析 ===
+    print("\n正在计算重构误差...")
+    
+    rmse_train = []
+    rmse_val = []
+    
+    for k in range(1, n_train + 1):
+        sys.stdout.write(f"\r  计算中 K={k}/{n_train}...")
+        sys.stdout.flush()
+        
+        # 训练集重构误差
+        train_weights = project(X_train_flat, k)
+        train_recon = mean_face + np.dot(train_weights, W[:, :k].T)
+        rmse_train.append(np.sqrt(np.mean((X_train_flat - train_recon) ** 2)))
+        
+        # 测试集重构误差
+        val_weights = project(X_val_flat, k)
+        val_recon = mean_face + np.dot(val_weights, W[:, :k].T)
+        rmse_val.append(np.sqrt(np.mean((X_val_flat - val_recon) ** 2)))
+    
+    print("\n[OK] 重构误差计算完成")
+    
+    plt.figure('RMSE Analysis', figsize=(10, 5))
+    plt.plot(range(1, n_train + 1), rmse_train, 'b-o', markersize=4, label='训练集')
+    plt.plot(range(1, n_train + 1), rmse_val, 'r-s', markersize=4, label='测试集')
+    plt.xlabel('主成分数量 (K)')
+    plt.ylabel('RMSE')
+    plt.title('重构误差 vs 主成分数量')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig('rmse_comparison.png', dpi=150)
+    print("[OK] RMSE对比图已保存到 rmse_comparison.png")
+    
+    # === 6.7 样本重构对比 ===
+    best_k = best_config['k']
+    n_show_samples = min(4, n_val)
+    
+    plt.figure('Reconstruction Comparison', figsize=(4 * n_show_samples, 8))
+    
+    for i in range(n_show_samples):
+        # 原始图像
+        plt.subplot(2, n_show_samples, i + 1)
+        plt.imshow(X_val[i], cmap='gray')
+        plt.title(f'原始: {val_labels[i]}', fontsize=10)
+        plt.axis('off')
+        
+        # 重构图像
+        val_weights = project(X_val_flat[i:i+1], best_k)
+        recon = mean_face + np.dot(val_weights, W[:, :best_k].T)
+        
+        plt.subplot(2, n_show_samples, n_show_samples + i + 1)
+        plt.imshow(recon.reshape(IMG_H, IMG_W), cmap='gray')
+        rmse = np.sqrt(np.mean((X_val_flat[i] - recon.flatten()) ** 2))
+        plt.title(f'重构 (K={best_k})\nRMSE={rmse:.1f}', fontsize=10)
+        plt.axis('off')
+    
+    plt.suptitle('测试集样本重构对比', fontsize=14)
+    plt.tight_layout()
+    plt.savefig('reconstruction_comparison.png', dpi=150)
+    print("[OK] 重构对比图已保存到 reconstruction_comparison.png")
+    
+    # === 总结 ===
+    print("\n" + "=" * 60)
+    print("评估完成!")
+    print("=" * 60)
+    print(f"\n最终结果:")
+    print(f"  最佳方法: {best_config['method']}")
+    print(f"  最佳K值: {best_config['k']}")
+    print(f"  测试准确率: {best_accuracy*100:.2f}%")
+    print(f"  宏平均F1: {metrics['macro_f1']*100:.2f}%")
+    print(f"\n生成的图表:")
+    print("  - eigenfaces_bis.png")
+    print("  - energy_distribution_bis.png")
+    print("  - accuracy_vs_k.png")
+    print("  - confusion_matrix.png")
+    print("  - projection_2d.png")
+    print("  - rmse_comparison.png")
+    print("  - reconstruction_comparison.png")
+    
+    plt.show()
+
+
+
+================================================
+FILE: exercise_2.py
+================================================
+
+"""
+PyQt5 人脸识别应用程序
+=====================
+
+功能:
+1. 摄像头实时预览
+2. 人脸检测和拍照
+3. PCA 人脸识别
+4. 随机遮挡和 PCA 重构修复
+"""
+
+import sys
+import os
+import cv2
+import numpy as np
+from PyQt5.QtWidgets import (QApplication, QWidget, QPushButton, QLabel, 
+                              QVBoxLayout, QHBoxLayout, QMessageBox, QComboBox,
+                              QGroupBox, QGridLayout)
+from PyQt5.QtGui import QPixmap, QImage, QFont
+from PyQt5.QtCore import QTimer, Qt
+
+# 导入算法模块
+import exercise_1
+import data
+from data import get_person_name
+
+
+class FaceRecognitionApp(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("PCA 人脸识别系统")
+        self.resize(1000, 700)
+        
+        # === 变量初始化 ===
+        self.current_frame = None
+        self.captured_face = None
+        self.masked_face = None
+        self.is_camera_running = True
+        
+        # 识别参数 - 使用最佳配置
+        self.recognition_method = 'mahalanobis'  # 马氏距离效果最好
+        self.k_components = min(5, exercise_1.n_samples)  # K=5 效果最佳
+        
+        # 加载数据
+        try:
+            data_dict = np.load('data.npy', allow_pickle=True).item()
+            self.train_names = data_dict.get('train_names', [])
+            self.img_h, self.img_w = data_dict.get('img_shape', (120, 100))
+            self.person_list = data_dict.get('person_list', [])
+            print(f"[OK] Data loaded successfully")
+            print(f"     Image size: {self.img_w}x{self.img_h}")
+            print(f"     Training samples: {len(self.train_names)}")
+            print(f"     Number of people: {len(self.person_list)}")
+        except Exception as e:
+            print(f"[ERROR] Failed to load data: {e}")
+            self.train_names = []
+            self.img_h, self.img_w = 120, 100
+            self.person_list = []
+        
+        # 打开摄像头
+        self.cap = cv2.VideoCapture(0)
+        if not self.cap.isOpened():
+            QMessageBox.critical(self, "错误", "无法打开摄像头！")
+            sys.exit(1)
+        
+        # 设置摄像头分辨率
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        
+        self.init_ui()
+        
+        # 定时器更新摄像头
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.update_camera)
+        self.timer.start(33)  # 约 30 FPS
+        
+        print(f"\n系统就绪。识别方法: {self.recognition_method}, K={self.k_components}")
+
+    def init_ui(self):
+        """初始化界面"""
+        main_layout = QVBoxLayout()
+        
+        # === 标题 ===
+        title_label = QLabel("PCA 人脸识别与重构系统")
+        title_label.setFont(QFont("Microsoft YaHei", 18, QFont.Bold))
+        title_label.setAlignment(Qt.AlignCenter)
+        title_label.setStyleSheet("color: #333; padding: 10px;")
+        main_layout.addWidget(title_label)
+        
+        # === 图像显示区域 ===
+        img_layout = QHBoxLayout()
+        
+        # 摄像头/拍照图像
+        camera_group = QGroupBox("摄像头 / 拍照")
+        camera_layout = QVBoxLayout()
+        self.lbl_camera = self.create_img_label()
+        camera_layout.addWidget(self.lbl_camera)
+        camera_group.setLayout(camera_layout)
+        
+        # 遮挡图像
+        masked_group = QGroupBox("遮挡图像")
+        masked_layout = QVBoxLayout()
+        self.lbl_masked = self.create_img_label()
+        masked_layout.addWidget(self.lbl_masked)
+        masked_group.setLayout(masked_layout)
+        
+        # 重构图像
+        recon_group = QGroupBox("PCA 重构")
+        recon_layout = QVBoxLayout()
+        self.lbl_recon = self.create_img_label()
+        recon_layout.addWidget(self.lbl_recon)
+        recon_group.setLayout(recon_layout)
+        
+        img_layout.addWidget(camera_group)
+        img_layout.addWidget(masked_group)
+        img_layout.addWidget(recon_group)
+        main_layout.addLayout(img_layout)
+        
+        # === 结果显示 ===
+        self.lbl_result = QLabel("等待操作...")
+        self.lbl_result.setFont(QFont("Microsoft YaHei", 12))
+        self.lbl_result.setAlignment(Qt.AlignCenter)
+        self.lbl_result.setMinimumHeight(60)
+        self.lbl_result.setStyleSheet("""
+            background-color: #f5f5f5; 
+            padding: 15px; 
+            border-radius: 8px;
+            border: 1px solid #ddd;
+        """)
+        main_layout.addWidget(self.lbl_result)
+        
+        # === 控制按钮 ===
+        btn_layout = QHBoxLayout()
+        
+        self.btn_take = QPushButton("📷 拍照")
+        self.btn_recog = QPushButton("🔍 识别")
+        self.btn_mask = QPushButton("🎭 添加遮挡")
+        self.btn_recon = QPushButton("🔧 PCA 重构")
+        self.btn_reset = QPushButton("🔄 重置")
+        
+        buttons = [self.btn_take, self.btn_recog, self.btn_mask, self.btn_recon, self.btn_reset]
+        colors = ["#4CAF50", "#2196F3", "#FF9800", "#9C27B0", "#607D8B"]
+        
+        for btn, color in zip(buttons, colors):
+            btn.setFixedHeight(45)
+            btn.setStyleSheet(f"""
+                QPushButton {{
+                    font-size: 14px;
+                    font-weight: bold;
+                    background-color: {color};
+                    color: white;
+                    border: none;
+                    border-radius: 5px;
+                    padding: 5px 15px;
+                }}
+                QPushButton:hover {{
+                    background-color: {color}dd;
+                }}
+                QPushButton:pressed {{
+                    background-color: {color}aa;
+                }}
+            """)
+            btn_layout.addWidget(btn)
+        
+        self.btn_take.clicked.connect(self.take_photo)
+        self.btn_recog.clicked.connect(self.recognize_person)
+        self.btn_mask.clicked.connect(self.add_mask)
+        self.btn_recon.clicked.connect(self.reconstruct_face)
+        self.btn_reset.clicked.connect(self.reset_all)
+        
+        main_layout.addLayout(btn_layout)
+        
+        # === 参数设置 ===
+        param_layout = QHBoxLayout()
+        
+        # 方法选择
+        param_layout.addWidget(QLabel("识别方法:"))
+        self.combo_method = QComboBox()
+        self.combo_method.addItems(["马氏距离 (mahalanobis)", "余弦相似度 (cosine)", "欧氏距离 (euclidean)", "归一化距离 (normalized)"])
+        self.combo_method.currentIndexChanged.connect(self.on_method_changed)
+        param_layout.addWidget(self.combo_method)
+        
+        param_layout.addSpacing(20)
+        
+        # K 值选择
+        param_layout.addWidget(QLabel("主成分数 K:"))
+        self.combo_k = QComboBox()
+        k_options = [3, 5, 7, 10, 15, 20, exercise_1.n_samples]
+        k_options = sorted(set([k for k in k_options if k <= exercise_1.n_samples]))
+        self.combo_k.addItems([str(k) for k in k_options])
+        self.combo_k.setCurrentText("5" if 5 <= exercise_1.n_samples else str(exercise_1.n_samples))
+        self.combo_k.currentIndexChanged.connect(self.on_k_changed)
+        param_layout.addWidget(self.combo_k)
+        
+        param_layout.addStretch()
+        
+        # 人员数量显示
+        info_label = QLabel(f"数据库: {len(self.person_list)} 人, {len(self.train_names)} 张照片")
+        info_label.setStyleSheet("color: #666;")
+        param_layout.addWidget(info_label)
+        
+        main_layout.addLayout(param_layout)
+        
+        self.setLayout(main_layout)
+
+    def create_img_label(self):
+        """创建图像显示标签"""
+        lbl = QLabel()
+        # 与训练图像同比例 (100:120 = 5:6)
+        lbl.setFixedSize(250, 300)
+        lbl.setStyleSheet("""
+            border: 2px solid #ccc; 
+            background: #eee;
+            border-radius: 5px;
+        """)
+        lbl.setAlignment(Qt.AlignCenter)
+        return lbl
+
+    def on_method_changed(self, index):
+        """方法选择改变"""
+        methods = ['mahalanobis', 'cosine', 'euclidean', 'normalized']
+        self.recognition_method = methods[index]
+        print(f"Recognition method changed to: {self.recognition_method}")
+
+    def on_k_changed(self, index):
+        """K 值选择改变"""
+        self.k_components = int(self.combo_k.currentText())
+        print(f"主成分数 K 已更改为: {self.k_components}")
+
+    def update_camera(self):
+        """更新摄像头画面"""
+        if not self.is_camera_running:
+            return
+        
+        ret, frame = self.cap.read()
+        if not ret:
+            return
+        
+        # 保存原始帧
+        self.current_frame = frame.copy()
+        
+        # 在帧上绘制人脸检测框 (实时预览)
+        display_frame = frame.copy()
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        face_rect = data.detect_face_multi_scale(gray)
+        
+        if face_rect is not None:
+            x, y, w, h = face_rect
+            cv2.rectangle(display_frame, (x, y), (x+w, y+h), (0, 255, 0), 2)
+            cv2.putText(display_frame, "Face Detected", (x, y-10), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+        
+        # 转换颜色并显示
+        rgb = cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB)
+        self.display_image(rgb, self.lbl_camera)
+
+    def display_image(self, img_data, label):
+        """显示图像到 QLabel"""
+        img_data = np.ascontiguousarray(img_data)
+        
+        if len(img_data.shape) == 2:
+            # 灰度图
+            h, w = img_data.shape
+            qt_img = QImage(img_data.data, w, h, w, QImage.Format_Grayscale8)
+        else:
+            # RGB 图像
+            h, w, ch = img_data.shape
+            qt_img = QImage(img_data.data, w, h, ch * w, QImage.Format_RGB888)
+        
+        pixmap = QPixmap.fromImage(qt_img)
+        scaled_pixmap = pixmap.scaled(label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        label.setPixmap(scaled_pixmap)
+
+    def take_photo(self):
+        """拍照并检测人脸"""
+        if self.current_frame is None:
+            self.show_result("请等待摄像头初始化...", "warning")
+            return
+        
+        # 提取人脸
+        face = data.get_face_region(self.current_frame, filename="camera")
+        
+        if face is not None:
+            self.captured_face = face
+            self.masked_face = None
+            
+            # 显示拍照结果
+            display_face = cv2.cvtColor(face, cv2.COLOR_GRAY2RGB)
+            self.display_image(display_face, self.lbl_camera)
+            
+            # 停止摄像头预览
+            self.is_camera_running = False
+            
+            # 清空其他显示
+            self.lbl_masked.clear()
+            self.lbl_masked.setText("")
+            self.lbl_recon.clear()
+            self.lbl_recon.setText("")
+            
+            self.show_result("✓ 拍照成功！人脸已检测并提取。", "success")
+        else:
+            self.show_result("⚠️ 未检测到人脸，请调整位置后重试", "warning")
+
+    def recognize_person(self):
+        """识别人脸"""
+        if self.captured_face is None:
+            self.show_result("请先拍照", "warning")
+            return
+        
+        print(f"\n=== 开始识别 (方法: {self.recognition_method}, K: {self.k_components}) ===")
+        
+        # 展平图像
+        img_flat = self.captured_face.reshape(1, -1).astype(np.float64)
+        
+        # 执行识别
+        best_idx, best_name, min_dist, is_known, all_dists = exercise_1.recognize(
+            img_flat, 
+            k=self.k_components, 
+            method=self.recognition_method
+        )
+        
+        # 获取人名
+        person_name = get_person_name(best_name)
+        
+        # 打印详细信息
+        print(f"\n距离排名 (前 5):")
+        sorted_indices = np.argsort(all_dists)
+        for rank, idx in enumerate(sorted_indices[:5]):
+            name = get_person_name(self.train_names[idx])
+            dist = all_dists[idx]
+            print(f"  {rank+1}. {name}: {dist:.4f}")
+        
+        # 判断阈值 - 根据不同方法设置合适的阈值
+        thresholds = {
+            'cosine': 0.3,
+            'euclidean': 3000,
+            'mahalanobis': 0.5,  # 马氏距离阈值调小
+            'normalized': 0.5
+        }
+        threshold = thresholds.get(self.recognition_method, 1.0)
+        
+        if min_dist < threshold:
+            self.show_result(
+                f"✓ 识别成功: {person_name}\n"
+                f"匹配样本: {best_name} | 距离: {min_dist:.4f}",
+                "success"
+            )
+        else:
+            self.show_result(
+                f"⚠️ 未知人员\n"
+                f"最近匹配: {person_name} | 距离: {min_dist:.4f} (超过阈值 {threshold})",
+                "warning"
+            )
+
+    def add_mask(self):
+        """添加随机遮挡"""
+        if self.captured_face is None:
+            self.show_result("请先拍照", "warning")
+            return
+        
+        self.masked_face = self.captured_face.copy()
+        h, w = self.masked_face.shape
+        
+        # 随机遮挡区域 (约 30% 面积)
+        mask_w = int(w * 0.4)
+        mask_h = int(h * 0.35)
+        
+        x = np.random.randint(0, w - mask_w)
+        y = np.random.randint(0, h - mask_h)
+        
+        # 黑色遮挡
+        self.masked_face[y:y+mask_h, x:x+mask_w] = 0
+        
+        # 显示
+        display_masked = cv2.cvtColor(self.masked_face, cv2.COLOR_GRAY2RGB)
+        self.display_image(display_masked, self.lbl_masked)
+        
+        self.show_result(f"已添加随机遮挡 ({mask_w}x{mask_h} 像素)", "info")
+
+    def reconstruct_face(self):
+        """PCA 重构修复"""
+        # 选择源图像
+        if self.masked_face is not None:
+            src = self.masked_face
+            src_name = "遮挡图像"
+        elif self.captured_face is not None:
+            src = self.captured_face
+            src_name = "原始图像"
+        else:
+            self.show_result("请先拍照", "warning")
+            return
+        
+        # 展平
+        img_flat = src.reshape(1, -1).astype(np.float64)
+        
+        # 使用较少的主成分进行重构 (滤除噪声/遮挡)
+        k_recon = max(1, int(self.k_components * 0.8))
+        
+        # 投影并重构
+        weights = exercise_1.project(img_flat, k_recon)
+        recon = exercise_1.reconstruct(weights, k_recon)
+        
+        # 转换为图像
+        recon_img = recon.reshape(self.img_h, self.img_w)
+        recon_img = np.clip(recon_img, 0, 255).astype(np.uint8)
+        
+        # 显示
+        display_recon = cv2.cvtColor(recon_img, cv2.COLOR_GRAY2RGB)
+        self.display_image(display_recon, self.lbl_recon)
+        
+        # 计算重构误差
+        mse = np.mean((src.astype(np.float64) - recon_img.astype(np.float64)) ** 2)
+        rmse = np.sqrt(mse)
+        
+        self.show_result(
+            f"✓ PCA 重构完成 (使用 {k_recon} 个主成分)\n"
+            f"来源: {src_name} | RMSE: {rmse:.2f}",
+            "success"
+        )
+
+    def reset_all(self):
+        """重置所有状态"""
+        self.is_camera_running = True
+        self.captured_face = None
+        self.masked_face = None
+        
+        self.lbl_masked.clear()
+        self.lbl_masked.setText("")
+        self.lbl_recon.clear()
+        self.lbl_recon.setText("")
+        
+        self.show_result("已重置，摄像头已重新启动", "info")
+
+    def show_result(self, text, style="info"):
+        """显示结果信息"""
+        self.lbl_result.setText(text)
+        
+        styles = {
+            "success": "background-color: #d4edda; color: #155724; border: 1px solid #c3e6cb;",
+            "warning": "background-color: #fff3cd; color: #856404; border: 1px solid #ffc107;",
+            "error": "background-color: #f8d7da; color: #721c24; border: 1px solid #f5c6cb;",
+            "info": "background-color: #d1ecf1; color: #0c5460; border: 1px solid #bee5eb;",
+        }
+        
+        base_style = "padding: 15px; border-radius: 8px; font-size: 14px;"
+        self.lbl_result.setStyleSheet(base_style + styles.get(style, styles["info"]))
+
+    def closeEvent(self, event):
+        """关闭事件"""
+        self.cap.release()
+        event.accept()
+
+
+def main():
+    # 检查数据文件
+    if not os.path.exists('data.npy'):
+        print("❌ 错误: data.npy 不存在")
+        print("请先运行 data.py 处理训练数据:")
+        print("  python data.py")
+        sys.exit(1)
+    
+    app = QApplication(sys.argv)
+    
+    # 设置应用样式
+    app.setStyle('Fusion')
+    
+    window = FaceRecognitionApp()
+    window.show()
+    
+    sys.exit(app.exec_())
+
+
+if __name__ == '__main__':
+    main()

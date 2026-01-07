@@ -1,317 +1,375 @@
+"""
+PCA 人脸识别算法 (Eigenfaces)
+===========================
+
+实现内容:
+1. PCA 特征提取 (Eigenface Trick)
+2. 多种距离度量 (欧氏距离、余弦相似度、马氏距离)
+3. 识别和重构功能
+"""
+
 import numpy as np
 import matplotlib.pyplot as plt
 import sys
+from data import get_person_name
 
 # ---------------------------------------------------------
-# 1. Load data
+# 1. 加载数据
 # ---------------------------------------------------------
 try:
-    # allow_pickle=True 是必须的，因为我们保存的是字典
     data_dict = np.load('data.npy', allow_pickle=True).item()
     X = data_dict['X_training']
-    # img_shape 存储的是 (height, width) = (480, 640) 横向图片
-    IMG_H, IMG_W = data_dict.get('img_shape', (480, 640))
-    print(f"✓ 已加载训练数据: {X.shape}")
-    print(f"  图片尺寸: {IMG_W}x{IMG_H} (宽x高，横向图片)")
+    IMG_H, IMG_W = data_dict.get('img_shape', (120, 100))
+    train_names = data_dict.get('train_names', [])
+    print(f"[OK] Loaded training data: {X.shape}")
+    print(f"     Image size: {IMG_W}x{IMG_H} (WxH)")
+    print(f"     Samples: {X.shape[0]}")
 except Exception as e:
-    print(f"❌ Error: data.npy not found or invalid. Run data.py first. Details: {e}")
-    # 防止报错的伪数据
-    # 注意：训练图片是横向的 (宽度640 > 高度480)
-    IMG_H, IMG_W = 480, 640
-    X = np.random.rand(16, IMG_H, IMG_W)
-    data_dict = {}
+    print(f"[ERROR] data.npy not found or invalid. Run data.py first.")
+    print(f"        Details: {e}")
+    IMG_H, IMG_W = 120, 100
+    X = np.random.rand(16, IMG_H, IMG_W) * 255
+    train_names = [f"person_{i}" for i in range(16)]
+    data_dict = {'train_names': train_names}
 
 n_samples = X.shape[0]
 n_features = IMG_H * IMG_W
 
-# 将图像展平: (n, height, width) -> (n, pixels)
-X_flat = X.reshape(n_samples, n_features)
+# 将图像展平并转换为浮点数
+X_flat = X.reshape(n_samples, n_features).astype(np.float64)
 
 # ---------------------------------------------------------
-# 2. PCA procedure (Eigenfaces)
+# 2. PCA 计算 (Eigenfaces)
 # ---------------------------------------------------------
+print("\n正在计算 PCA 特征脸...")
 
-print("正在计算 PCA 特征脸...")
 # 2.1 计算平均脸
 mean_face = np.mean(X_flat, axis=0)
 
 # 2.2 去中心化
 X_centered = X_flat - mean_face
 
-# 2.3 Eigenface Trick (快照法)
-# L = X * X.T
-L = np.dot(X_centered, X_centered.T)
+# 2.3 Eigenface Trick (计算小矩阵的特征值)
+# 当 n_samples << n_features 时，计算 L = X * X.T 更高效
+L = np.dot(X_centered, X_centered.T)  # (n_samples, n_samples)
 
-# 2.4 计算 L 的特征值和特征向量
-eigenvalues, eigenvectors_L = np.linalg.eig(L)
+# 2.4 计算特征值和特征向量
+eigenvalues, eigenvectors_L = np.linalg.eigh(L)  # eigh 用于对称矩阵，更稳定
 
-# 2.5 排序 (从大到小)
+# 2.5 按特征值降序排序
 sorted_indices = np.argsort(eigenvalues)[::-1]
 eigenvalues = eigenvalues[sorted_indices]
 eigenvectors_L = eigenvectors_L[:, sorted_indices]
 
-# 2.6 映射回原始特征空间得到 "特征脸"
-# Eigenfaces = X.T * Eigenvectors_L
-# W shape: (pixels, n)
-W = np.dot(X_centered.T, eigenvectors_L)
+# 2.6 映射回原始特征空间得到 Eigenfaces
+# W = X_centered.T @ eigenvectors_L
+W = np.dot(X_centered.T, eigenvectors_L)  # (n_features, n_samples)
 
-# 2.7 归一化特征脸
+# 2.7 归一化特征脸 (每个特征向量归一化为单位向量)
 for i in range(n_samples):
     norm = np.linalg.norm(W[:, i])
-    if norm > 0:
+    if norm > 1e-10:
         W[:, i] = W[:, i] / norm
 
-# 定义保留的主成分数量
-n_components = n_samples
+# 确保特征值为正实数
+eigenvalues = np.maximum(np.real(eigenvalues), 1e-10)
 
-# 保留特征值供外部使用（用于加权距离计算）
-# eigenvalues 是实数部分
-eigenvalues = np.real(eigenvalues)
+# 使用的主成分数量 (可以选择保留能量的 95% 或全部)
+# 计算累积能量
+cumulative_energy = np.cumsum(eigenvalues) / np.sum(eigenvalues)
+# 找到保留 95% 能量所需的主成分数
+n_components_95 = np.searchsorted(cumulative_energy, 0.95) + 1
+n_components = n_samples  # 保留全部用于灵活性
 
-print(f"✓ PCA 计算完成，特征向量维度: {W.shape}")
-print(f"  保留主成分数: {n_components}")
+print(f"[OK] PCA calculation complete")
+print(f"     Eigenvectors: {n_samples}")
+print(f"     95% energy requires: {n_components_95} components")
 
 # ---------------------------------------------------------
-# 3. Reusable Functions
+# 3. 核心函数
 # ---------------------------------------------------------
 
 def project(image_flat, k=None):
     """
     将图像投影到特征空间
-    输入: image_flat (1, P)
-    输出: weights (1, k)
-    """
-    if k is None: k = n_components
-    if k > n_samples: k = n_samples
     
-    centered = image_flat - mean_face
-    w_k = W[:, :k]
-    weights = np.dot(centered, w_k)
+    参数:
+        image_flat: 展平的图像 (1, n_features) 或 (n, n_features)
+        k: 使用的主成分数量
+    
+    返回:
+        投影权重 (1, k) 或 (n, k)
+    """
+    if k is None:
+        k = n_components
+    k = min(k, n_samples)
+    
+    # 确保是 2D
+    if image_flat.ndim == 1:
+        image_flat = image_flat.reshape(1, -1)
+    
+    centered = image_flat.astype(np.float64) - mean_face
+    weights = np.dot(centered, W[:, :k])
     return weights
+
 
 def reconstruct(weights, k=None):
     """
-    从特征权重重构图像
-    输入: weights (1, k)
-    输出: recon_img (1, P)
-    """
-    if k is None: k = n_components
-    if k > n_samples: k = n_samples
+    从投影权重重构图像
     
-    w_k = W[:, :k]
-    recon = mean_face + np.dot(weights, w_k.T)
+    参数:
+        weights: 投影权重 (1, k) 或 (n, k)
+        k: 使用的主成分数量
+    
+    返回:
+        重构的图像 (1, n_features) 或 (n, n_features)
+    """
+    if k is None:
+        k = weights.shape[-1]
+    k = min(k, n_samples)
+    
+    # 确保是 2D
+    if weights.ndim == 1:
+        weights = weights.reshape(1, -1)
+    
+    recon = mean_face + np.dot(weights[:, :k], W[:, :k].T)
     return recon
 
-# 预计算训练集的投影权重 (用于识别)
+
+def compute_distance(weights1, weights2, method='cosine'):
+    """
+    计算两个投影权重向量之间的距离
+    
+    方法:
+        'euclidean': 欧氏距离
+        'cosine': 余弦相似度 (转换为距离)
+        'mahalanobis': 马氏距离 (使用特征值加权)
+        'normalized': 归一化欧氏距离 (先 L2 归一化再计算欧氏距离)
+    """
+    diff = weights1 - weights2
+    
+    if method == 'euclidean':
+        return np.linalg.norm(diff, axis=-1)
+    
+    elif method == 'cosine':
+        # 余弦相似度 = 1 - cos(theta)
+        norm1 = np.linalg.norm(weights1, axis=-1, keepdims=True)
+        norm2 = np.linalg.norm(weights2, axis=-1, keepdims=True)
+        cos_sim = np.sum(weights1 * weights2, axis=-1) / (norm1.flatten() * norm2.flatten() + 1e-10)
+        return 1.0 - cos_sim  # 转换为距离 (越小越相似)
+    
+    elif method == 'mahalanobis':
+        # 使用特征值的倒数作为权重
+        k = diff.shape[-1]
+        weights_scale = 1.0 / np.sqrt(eigenvalues[:k] + 1e-10)
+        weighted_diff = diff * weights_scale
+        return np.linalg.norm(weighted_diff, axis=-1)
+    
+    elif method == 'normalized':
+        # 先归一化再计算欧氏距离 (相当于角度距离)
+        w1_norm = weights1 / (np.linalg.norm(weights1, axis=-1, keepdims=True) + 1e-10)
+        w2_norm = weights2 / (np.linalg.norm(weights2, axis=-1, keepdims=True) + 1e-10)
+        return np.linalg.norm(w1_norm - w2_norm, axis=-1)
+    
+    else:
+        return np.linalg.norm(diff, axis=-1)
+
+
+def recognize(image_flat, k=None, method='cosine', threshold=None):
+    """
+    识别人脸
+    
+    参数:
+        image_flat: 待识别图像 (展平)
+        k: 使用的主成分数量
+        method: 距离计算方法
+        threshold: 识别阈值 (超过则判定为未知)
+    
+    返回:
+        (最佳匹配索引, 最佳匹配名字, 距离, 是否在阈值内)
+    """
+    if k is None:
+        k = min(n_samples, 20)  # 默认使用前 20 个主成分
+    
+    # 投影待识别图像
+    target_weights = project(image_flat, k)
+    
+    # 计算与所有训练样本的距离
+    train_weights = project(X_flat, k)
+    
+    distances = []
+    for i in range(n_samples):
+        dist = compute_distance(target_weights, train_weights[i:i+1], method)
+        distances.append(dist.item())
+    
+    distances = np.array(distances)
+    best_idx = np.argmin(distances)
+    min_dist = distances[best_idx]
+    best_name = train_names[best_idx]
+    
+    # 阈值判定
+    if threshold is not None:
+        is_known = min_dist < threshold
+    else:
+        is_known = True
+    
+    return best_idx, best_name, min_dist, is_known, distances
+
+
+# 预计算训练集的投影权重
 train_projections = project(X_flat, n_components)
 
 # ---------------------------------------------------------
-# 4. Visualization & Analysis (独立运行时执行)
+# 4. 可视化和分析 (独立运行时执行)
 # ---------------------------------------------------------
 if __name__ == "__main__":
     import matplotlib
     matplotlib.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'SimSun']
     matplotlib.rcParams['axes.unicode_minus'] = False
     
-    # === 特征脸可视化 (全部) ===
-    try:
-        # 计算布局：平均脸 + 所有特征脸
-        total_plots = 1 + n_samples  # 1个平均脸 + n个特征脸
-        cols = 4
-        rows = (total_plots + cols - 1) // cols
-        
-        plt.figure('Eigenfaces Analysis', figsize=(12, 3 * rows))
-        
-        # 1. 平均脸
-        plt.subplot(rows, cols, 1)
-        plt.imshow(mean_face.reshape(IMG_H, IMG_W), cmap='gray')
-        plt.title('Mean Face')
+    # === 4.1 特征脸可视化 ===
+    print("\n=== 特征脸可视化 ===")
+    
+    # 显示平均脸和前几个特征脸
+    n_show = min(12, n_samples)
+    cols = 4
+    rows = (n_show + 1 + cols - 1) // cols
+    
+    plt.figure('Eigenfaces', figsize=(12, 3 * rows))
+    
+    # 平均脸
+    plt.subplot(rows, cols, 1)
+    plt.imshow(mean_face.reshape(IMG_H, IMG_W), cmap='gray')
+    plt.title('平均脸', fontsize=10)
+    plt.axis('off')
+    
+    # 特征脸
+    for i in range(n_show):
+        plt.subplot(rows, cols, i + 2)
+        eigenface = W[:, i].reshape(IMG_H, IMG_W)
+        plt.imshow(eigenface, cmap='gray')
+        # 显示该特征脸的能量占比
+        energy_pct = eigenvalues[i] / np.sum(eigenvalues) * 100
+        plt.title(f'特征脸 {i+1}\n({energy_pct:.1f}%)', fontsize=9)
         plt.axis('off')
-        
-        # 2. 所有特征脸
-        for i in range(n_samples):
-            plt.subplot(rows, cols, i + 2)
-            plt.imshow(W[:, i].reshape(IMG_H, IMG_W), cmap='gray')
-            plt.title(f'Eigenface {i+1}')
-            plt.axis('off')
-        
-        plt.suptitle(f'平均脸 + {n_samples} 个特征脸', fontsize=14)
-        plt.tight_layout()
-        plt.savefig('eigenfaces_all.png', dpi=150)
-        plt.show(block=False) # 不阻塞，继续运行 RMSE 计算
-        plt.pause(0.1)
-    except Exception as e:
-        print(f"绘图警告: {e}")
-
-    # === RMSE 分析 (优化版) ===
+    
+    plt.suptitle(f'平均脸 + 前 {n_show} 个特征脸', fontsize=14)
+    plt.tight_layout()
+    plt.savefig('eigenfaces_all.png', dpi=150)
+    print("[OK] Eigenfaces saved to eigenfaces_all.png")
+    
+    # === 4.2 能量分布图 ===
+    plt.figure('Energy Distribution', figsize=(10, 4))
+    
+    plt.subplot(1, 2, 1)
+    plt.bar(range(1, n_samples + 1), eigenvalues / np.sum(eigenvalues) * 100)
+    plt.xlabel('主成分序号')
+    plt.ylabel('能量占比 (%)')
+    plt.title('各主成分能量分布')
+    
+    plt.subplot(1, 2, 2)
+    plt.plot(range(1, n_samples + 1), cumulative_energy * 100, 'b-o', markersize=4)
+    plt.axhline(y=95, color='r', linestyle='--', label='95% 能量线')
+    plt.axvline(x=n_components_95, color='g', linestyle='--', label=f'k={n_components_95}')
+    plt.xlabel('主成分数量')
+    plt.ylabel('累积能量 (%)')
+    plt.title('累积能量曲线')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    plt.savefig('energy_distribution.png', dpi=150)
+    print("[OK] Energy distribution saved to energy_distribution.png")
+    
+    # === 4.3 验证集识别测试 ===
     if 'X_validation' in data_dict and len(data_dict['X_validation']) > 0:
+        print("\n=== 验证集识别测试 ===")
+        
         X_val = data_dict['X_validation']
-        n_val = X_val.shape[0]
-        X_val_flat = X_val.reshape(n_val, -1)
+        val_names = data_dict['val_names']
+        n_val = len(X_val)
+        X_val_flat = X_val.reshape(n_val, -1).astype(np.float64)
         
-        # 【优化】预先对所有验证数据去中心化
-        X_val_centered = X_val_flat - mean_face
+        # 测试不同的 k 值和方法
+        methods = ['cosine', 'euclidean', 'mahalanobis']
+        k_values = [5, 10, 15, 20, 25, 30, n_samples]
+        k_values = [k for k in k_values if k <= n_samples]
         
-        # 归一化 (L2 Normalize) - 暂时注释掉，只在投影后归一化
-        # norms_val = np.linalg.norm(X_val_centered, axis=1, keepdims=True)
-        # X_val_centered = X_val_centered / (norms_val + 1e-10)
+        best_accuracy = 0
+        best_config = None
         
-        # 同样对训练数据做归一化
-        # X_centered_norm = X_centered / (np.linalg.norm(X_centered, axis=1, keepdims=True) + 1e-10)
+        print(f"\n{'Method':<15} {'K':<5} {'Accuracy':<12} {'Correct':<10}")
+        print("-" * 45)
         
-        # 【优化】一次性计算所有维度的投影权重 (Matrix Multiplication)
-        # Shape: (n_val, n_components)
-        print("\n正在预计算验证集投影权重...")
-        all_val_weights = np.dot(X_val_centered, W)
+        for method in methods:
+            for k in k_values:
+                correct = 0
+                for i in range(n_val):
+                    _, pred_name, _, _, _ = recognize(X_val_flat[i], k=k, method=method)
+                    pred_person = get_person_name(pred_name)
+                    true_person = get_person_name(val_names[i])
+                    if pred_person == true_person:
+                        correct += 1
+                
+                accuracy = correct / n_val * 100
+                print(f"{method:<15} {k:<5} {accuracy:<12.2f}% {correct}/{n_val}")
+                
+                if accuracy > best_accuracy:
+                    best_accuracy = accuracy
+                    best_config = (method, k)
+        
+        print(f"\n最佳配置: 方法={best_config[0]}, K={best_config[1]}, 准确率={best_accuracy:.2f}%")
+        
+        # 使用最佳配置详细输出结果
+        print(f"\n=== 详细识别结果 (方法={best_config[0]}, K={best_config[1]}) ===")
+        method, k = best_config
+        
+        for i in range(n_val):
+            _, pred_name, dist, _, all_dists = recognize(X_val_flat[i], k=k, method=method)
+            pred_person = get_person_name(pred_name)
+            true_person = get_person_name(val_names[i])
+            
+            is_correct = pred_person == true_person
+            mark = "[Y]" if is_correct else "[N]"
+            
+            # 找到同一人在训练集中的最小距离
+            same_person_dists = [all_dists[j] for j in range(n_samples) 
+                                if get_person_name(train_names[j]) == true_person]
+            min_same_dist = min(same_person_dists) if same_person_dists else float('inf')
+            
+            print(f"  {mark} 真实: {true_person:<12} 预测: {pred_person:<12} "
+                  f"距离: {dist:.4f} (同人最小: {min_same_dist:.4f})")
+        
+        # === 4.4 重构误差分析 ===
+        print("\n=== 重构误差 (RMSE) 分析 ===")
         
         rmse_list = []
-        k_values = range(1, n_samples + 1)
-        
-        print("开始计算重构误差 (RMSE)...")
-        
-        # 循环计算不同 K 下的误差
-        for k in k_values:
-            # 进度条显示，防止以为卡死
-            sys.stdout.write(f"\r  -> 正在计算 K={k}/{n_samples} ...")
+        for k in range(1, n_samples + 1):
+            sys.stdout.write(f"\r  计算中 K={k}/{n_samples}...")
             sys.stdout.flush()
             
-            # 取出前 k 个权重和特征向量
-            # w_k shape: (n_val, k)
-            w_val_k = all_val_weights[:, :k]
-            # eigen_k shape: (P, k)
-            eigen_k = W[:, :k]
+            val_weights = project(X_val_flat, k)
+            recon = reconstruct(val_weights, k)
             
-            # 【优化3】批量重构 (利用矩阵乘法)
-            # Reconstruct_centered = Weights * Eigenvectors.T
-            # Shape: (n_val, P)
-            recon_centered = np.dot(w_val_k, eigen_k.T)
-            
-            # 计算误差 (直接对比去中心化数据，效果一样但少了一步加法)
-            diff = X_val_centered - recon_centered
-            mse = np.mean(diff ** 2)
+            mse = np.mean((X_val_flat - recon) ** 2)
             rmse = np.sqrt(mse)
             rmse_list.append(rmse)
-            
-        print("\n✓ RMSE 计算完成！")
-
-        # === 识别率分析 (新增) ===
-        print("\n=== 识别率评估 (Validation Set) ===")
-        correct_count = 0
-        total_count = n_val
         
-        # 使用最佳 K 值 (或全部) 进行识别测试
-        # 这里我们使用 n_components (即全部特征)
-        k_recog = n_components
+        print("\n[OK] RMSE calculation complete")
         
-        # 训练集投影 (n_train, k)
-        train_proj = project(X_flat, k_recog)
-        # 验证集投影 (n_val, k)
-        val_proj = project(X_val_flat, k_recog)
-        
-        # 归一化因子 (可选，如果使用加权距离)
-        # scale = np.sqrt(eigenvalues[:k_recog] + 1e-6)
-        
-        # 搜索最佳 K 值以获得最高准确率
-        best_acc = 0
-        best_k = 0
-        
-        print(f"\n{'K':<5} {'Accuracy':<10} {'Correct':<10}")
-        print("-" * 30)
-        
-        # 尝试不同的 K 值
-        # 优化：丢弃前 start_k 个主成分（通常包含光照变化）
-        # 尝试组合: (start_k, num_k)
-        
-        best_start_k = 0
-        for start_k in [0, 1, 2, 3]: # 尝试丢弃前 0-3 个主成分
-            print(f"\n--- 丢弃前 {start_k} 个主成分 ---")
-            for k_test in range(1, n_samples - start_k + 1):
-                # 选择成分范围 [start_k : start_k + k_test]
-                indices = slice(start_k, start_k + k_test)
-                w_k = W[:, indices] #(P, k)
-                
-                # 计算投影 (使用归一化前的原始中心化数据)
-                # 之前代码里我加了 X_centered_norm，但这里为了逻辑清晰，
-                # 我们坚持：去中心化 -> 投影 -> 归一化特征向量
-                
-                train_centered = X_flat - mean_face
-                train_proj_k = np.dot(train_centered, w_k)
-                
-                # 归一化特征向量 (L2 Normalization)
-                norms = np.linalg.norm(train_proj_k, axis=1, keepdims=True)
-                train_proj_k = train_proj_k / (norms + 1e-10)
-                
-                val_centered = X_val_flat - mean_face
-                val_proj_k = np.dot(val_centered, w_k)
-                
-                # 同样归一化验证集
-                norms_val = np.linalg.norm(val_proj_k, axis=1, keepdims=True)
-                val_proj_k = val_proj_k / (norms_val + 1e-10)
-                
-                curr_correct = 0
-                
-                for i in range(n_val):
-                    target_w = val_proj_k[i]
-                    diff = train_proj_k - target_w
-                    dists = np.linalg.norm(diff, axis=1)
-                    min_idx = np.argmin(dists)
-                    
-                    pred_name = data_dict['train_names'][min_idx]
-                    true_name = data_dict['val_names'][i]
-                    
-                    if pred_name.split('_')[0] == true_name.split('_')[0]:
-                        curr_correct += 1
-                
-                acc = curr_correct / n_val * 100
-                print(f"保留 {k_test:<2} 个 (Index {start_k}-{start_k+k_test}): {acc:.2f}% ({curr_correct}/{n_val})")
-                
-                if acc >= best_acc:
-                    best_acc = acc
-                    best_k = k_test
-                    best_start_k = start_k
-
-        print(f"\n最佳准确率: {best_acc:.2f}% (丢弃前 {best_start_k} 个, 保留 {best_k} 个)")
-        
-        # === 详细结果 (使用最佳参数) ===
-        print(f"\n=== 详细结果 (Index {best_start_k}-{best_start_k+best_k}) ===")
-        
-        indices = slice(best_start_k, best_start_k + best_k)
-        w_k = W[:, indices]
-        
-        train_centered = X_flat - mean_face
-        train_proj = np.dot(train_centered, w_k)
-        # 归一化
-        train_proj = train_proj / (np.linalg.norm(train_proj, axis=1, keepdims=True) + 1e-10)
-        
-        val_centered = X_val_flat - mean_face
-        val_proj = np.dot(val_centered, w_k)
-        # 归一化
-        val_proj = val_proj / (np.linalg.norm(val_proj, axis=1, keepdims=True) + 1e-10)
-        
-        correct_count = 0
-        for i in range(n_val):
-            target_w = val_proj[i]
-            diff = train_proj - target_w
-            dists = np.linalg.norm(diff, axis=1)
-            min_idx = np.argmin(dists)
-            pred_name = data_dict['train_names'][min_idx]
-            true_name = data_dict['val_names'][i]
-            
-            is_correct = (pred_name.split('_')[0] == true_name.split('_')[0])
-            if is_correct: correct_count += 1
-            
-            mark = "✓" if is_correct else "❌"
-            print(f"  {mark} True: {true_name:<15} Pred: {pred_name:<15} (Dist: {dists[min_idx]:.4f})")
-            
-        plt.figure('Reconstruction Error (RMSE)')
-        plt.plot(k_values, rmse_list, 'r-o')
-        plt.title('RMSE vs Number of Principal Components')
-        plt.xlabel('k (Components)')
+        # 绘制 RMSE 曲线
+        plt.figure('RMSE Analysis', figsize=(10, 5))
+        plt.plot(range(1, n_samples + 1), rmse_list, 'r-o', markersize=4)
+        plt.xlabel('主成分数量 (K)')
         plt.ylabel('RMSE')
-        plt.grid(True)
-        # plt.show() 
-        plt.savefig('rmse_plot.png') # 保存而不是显示
-        print("RMSE plot saved to rmse_plot.png")
+        plt.title('重构误差 vs 主成分数量')
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig('rmse_plot.png', dpi=150)
+        print("[OK] RMSE plot saved to rmse_plot.png")
         
     else:
-        print("未找到验证集，跳过 RMSE 分析。")
+        print("\n未找到验证集，跳过识别测试。")
+    
+    # 显示所有图形
+    plt.show()
